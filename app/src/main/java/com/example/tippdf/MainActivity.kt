@@ -1,0 +1,3087 @@
+package com.example.tippdf
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color as AndroidColor
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import android.util.LruCache
+import android.view.MotionEvent
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+enum class DarkMode(val label: String) {
+    LIGHT("Açık"),
+    SMART_HUE("Ton Koyu"),
+    ANATOMY_PRESERVE("Anatomi");
+
+    fun next(): DarkMode = when (this) {
+        LIGHT -> SMART_HUE
+        SMART_HUE -> ANATOMY_PRESERVE
+        ANATOMY_PRESERVE -> LIGHT
+    }
+
+    companion object {
+        fun fromName(name: String): DarkMode = entries.firstOrNull { it.name == name } ?: LIGHT
+    }
+}
+
+enum class FitMode(val label: String) {
+    FIT_PAGE("Sığdır"),
+    FIT_WIDTH("Geniş");
+
+    fun toggle(): FitMode = if (this == FIT_PAGE) FIT_WIDTH else FIT_PAGE
+
+    companion object {
+        fun fromName(name: String): FitMode = entries.firstOrNull { it.name == name } ?: FIT_PAGE
+    }
+}
+
+enum class ViewMode(val label: String) {
+    CONTINUOUS("Sürekli"),
+    SINGLE_PAGE("Tek Sayfa");
+
+    fun toggle(): ViewMode = if (this == CONTINUOUS) SINGLE_PAGE else CONTINUOUS
+
+    companion object {
+        fun fromName(name: String): ViewMode = entries.firstOrNull { it.name == name } ?: CONTINUOUS
+    }
+}
+
+enum class SwipeDirection(val label: String) {
+    BOTH("Yatay + Dikey"),
+    HORIZONTAL("Sadece Yatay"),
+    VERTICAL("Sadece Dikey");
+
+    companion object {
+        fun fromName(name: String?): SwipeDirection = entries.firstOrNull { it.name == name } ?: BOTH
+    }
+}
+
+enum class PageGap(val label: String, val dpValue: Dp) {
+    NONE("Yok", 0.dp),
+    COMPACT("Dar", 6.dp),
+    WIDE("Geniş", 16.dp);
+
+    companion object {
+        fun fromName(name: String?): PageGap = entries.firstOrNull { it.name == name } ?: COMPACT
+    }
+}
+
+data class ViewerSettings(
+    val swipeDirection: SwipeDirection = SwipeDirection.BOTH,
+    val pageGap: PageGap = PageGap.COMPACT,
+    val keepScreenOn: Boolean = true,
+    val immersiveMode: Boolean = true,
+    val doubleTapZoom: Boolean = true,
+    val maxZoom: Float = 6f,
+    val showCornerPageBadge: Boolean = true
+)
+
+object ViewerSettingsStore {
+    private const val PREFS_NAME = "tip_pdf_viewer_settings"
+
+    fun load(context: Context): ViewerSettings {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return ViewerSettings(
+            swipeDirection = SwipeDirection.fromName(prefs.getString("swipeDirection", null)),
+            pageGap = PageGap.fromName(prefs.getString("pageGap", null)),
+            keepScreenOn = prefs.getBoolean("keepScreenOn", true),
+            immersiveMode = prefs.getBoolean("immersiveMode", true),
+            doubleTapZoom = prefs.getBoolean("doubleTapZoom", true),
+            maxZoom = prefs.getFloat("maxZoom", 6f).coerceIn(4f, 10f),
+            showCornerPageBadge = prefs.getBoolean("showCornerPageBadge", true)
+        )
+    }
+
+    fun save(context: Context, settings: ViewerSettings) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString("swipeDirection", settings.swipeDirection.name)
+            .putString("pageGap", settings.pageGap.name)
+            .putBoolean("keepScreenOn", settings.keepScreenOn)
+            .putBoolean("immersiveMode", settings.immersiveMode)
+            .putBoolean("doubleTapZoom", settings.doubleTapZoom)
+            .putFloat("maxZoom", settings.maxZoom)
+            .putBoolean("showCornerPageBadge", settings.showCornerPageBadge)
+            .apply()
+    }
+}
+
+data class RecentPdf(
+    val uriString: String,
+    val title: String,
+    val pageCount: Int,
+    val lastPage: Int,
+    val lastOpenedMs: Long,
+    val thumbPath: String?
+)
+
+object RecentPdfStore {
+    private const val PREFS_NAME = "tip_pdf_library"
+    private const val KEY_RECENTS = "recent_pdfs_v1"
+    private const val MAX_ITEMS = 30
+
+    fun load(context: Context): List<RecentPdf> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_RECENTS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        RecentPdf(
+                            uriString = obj.getString("uri"),
+                            title = obj.optString("title", "Adsız Belge"),
+                            pageCount = obj.optInt("pageCount", 0),
+                            lastPage = obj.optInt("lastPage", 0),
+                            lastOpenedMs = obj.optLong("lastOpenedMs", 0L),
+                            thumbPath = obj.optString("thumbPath", "").ifBlank { null }
+                        )
+                    )
+                }
+            }.sortedByDescending { it.lastOpenedMs }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun save(context: Context, list: List<RecentPdf>) {
+        val arr = JSONArray()
+        list.take(MAX_ITEMS).forEach { item ->
+            arr.put(
+                JSONObject().apply {
+                    put("uri", item.uriString)
+                    put("title", item.title)
+                    put("pageCount", item.pageCount)
+                    put("lastPage", item.lastPage)
+                    put("lastOpenedMs", item.lastOpenedMs)
+                    put("thumbPath", item.thumbPath ?: "")
+                }
+            )
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_RECENTS, arr.toString()).apply()
+    }
+
+    fun recordOpen(context: Context, uriString: String, title: String): List<RecentPdf> {
+        val current = load(context).toMutableList()
+        val existingIdx = current.indexOfFirst { it.uriString == uriString }
+        val now = System.currentTimeMillis()
+        val updated = if (existingIdx >= 0) {
+            val old = current.removeAt(existingIdx)
+            old.copy(title = title.ifBlank { old.title }, lastOpenedMs = now)
+        } else {
+            RecentPdf(uriString, title.ifBlank { "Adsız Belge" }, 0, 0, now, null)
+        }
+        current.add(0, updated)
+        save(context, current)
+        return current
+    }
+
+    fun updateMetadata(context: Context, uriString: String, pageCount: Int, thumbPath: String?): List<RecentPdf> {
+        val current = load(context).toMutableList()
+        val idx = current.indexOfFirst { it.uriString == uriString }
+        if (idx >= 0) {
+            val old = current[idx]
+            current[idx] = old.copy(pageCount = if (pageCount > 0) pageCount else old.pageCount, thumbPath = thumbPath ?: old.thumbPath)
+            save(context, current)
+        }
+        return current
+    }
+
+    fun updateProgress(context: Context, uriString: String, lastPage: Int, pageCount: Int): List<RecentPdf> {
+        val current = load(context).toMutableList()
+        val idx = current.indexOfFirst { it.uriString == uriString }
+        if (idx >= 0) {
+            val old = current[idx]
+            current[idx] = old.copy(
+                lastPage = lastPage.coerceAtLeast(0),
+                pageCount = if (pageCount > 0) pageCount else old.pageCount,
+                lastOpenedMs = System.currentTimeMillis()
+            )
+            save(context, current)
+        }
+        return current
+    }
+
+    fun remove(context: Context, uriString: String): List<RecentPdf> {
+        val current = load(context).toMutableList()
+        current.firstOrNull { it.uriString == uriString }?.thumbPath?.let { runCatching { File(it).delete() } }
+        current.removeAll { it.uriString == uriString }
+        save(context, current)
+        return current
+    }
+}
+
+private data class TextEditorRequest(
+    val pageIndex: Int,
+    val existing: TextNoteItem?,
+    val xNorm: Float,
+    val yNorm: Float,
+    val spawnScale: Float = 1f
+)
+
+private data class SpawnAnchor(
+    val pageIndex: Int,
+    val xNorm: Float,
+    val yNorm: Float,
+    val pageAspect: Float,
+    val scaleAtCapture: Float
+)
+
+private class ViewportPageLocator {
+    var contentCoords: LayoutCoordinates? = null
+    var viewerWidthPx: Float = 0f
+    var viewerHeightPx: Float = 0f
+    var toolbarHeightPx: Float = 0f
+    val pageCoords = HashMap<Int, LayoutCoordinates>()
+    val pageAspects = HashMap<Int, Float>()
+
+    fun resolveCenterAnchor(
+        scale: Float,
+        offsetX: Float,
+        offsetY: Float,
+        fallbackPage: Int,
+        fallbackAspect: Float
+    ): SpawnAnchor {
+        val cCoords = contentCoords
+        val safeScale = scale.coerceAtLeast(1f)
+        if (cCoords == null || !cCoords.isAttached || viewerWidthPx <= 1f || viewerHeightPx <= 1f) {
+            return SpawnAnchor(fallbackPage, 0.5f, 0.5f, fallbackAspect, safeScale)
+        }
+
+        val visibleTop = toolbarHeightPx.coerceIn(0f, viewerHeightPx * 0.42f)
+        val screenCenterX = viewerWidthPx * 0.5f
+        val screenCenterY = (visibleTop + viewerHeightPx) * 0.5f
+
+        val targetLocal = Offset(
+            x = (screenCenterX - offsetX) / safeScale,
+            y = (screenCenterY - offsetY) / safeScale
+        )
+
+        var bestPage = fallbackPage
+        var bestRect: Rect? = null
+        var bestDist = Float.MAX_VALUE
+
+        val staleKeys = ArrayList<Int>()
+        for ((pIdx, pCoord) in pageCoords) {
+            if (!pCoord.isAttached) {
+                staleKeys.add(pIdx)
+                continue
+            }
+            val rect = runCatching {
+                cCoords.localBoundingBoxOf(pCoord, clipBounds = false)
+            }.getOrNull() ?: continue
+            if (rect.width < 10f || rect.height < 10f) continue
+
+            if (rect.contains(targetLocal)) {
+                bestPage = pIdx
+                bestRect = rect
+                break
+            }
+            val cx = targetLocal.x.coerceIn(rect.left, rect.right)
+            val cy = targetLocal.y.coerceIn(rect.top, rect.bottom)
+            val d = hypot(targetLocal.x - cx, targetLocal.y - cy)
+            if (d < bestDist) {
+                bestDist = d
+                bestPage = pIdx
+                bestRect = rect
+            }
+        }
+        staleKeys.forEach { pageCoords.remove(it) }
+
+        val chosen = bestRect ?: return SpawnAnchor(fallbackPage, 0.5f, 0.5f, fallbackAspect, safeScale)
+        val xNorm = ((targetLocal.x - chosen.left) / chosen.width).coerceIn(0.05f, 0.95f)
+        val yNorm = ((targetLocal.y - chosen.top) / chosen.height).coerceIn(0.05f, 0.95f)
+        val aspect = pageAspects[bestPage] ?: fallbackAspect
+        return SpawnAnchor(bestPage, xNorm, yNorm, aspect, safeScale)
+    }
+}
+
+private data class OverlayCallbacks(
+    val onSelectItem: (Long?) -> Unit,
+    val onToggleTapeReveal: (Long) -> Unit,
+    val onEditTextNote: (Int, TextNoteItem) -> Unit,
+    val onEditImageCrop: (Int, ImageNoteItem) -> Unit,
+    val onDuplicateImage: (Int, ImageNoteItem) -> Unit,
+    val onDuplicateText: (Int, TextNoteItem) -> Unit,
+    val onDuplicateTape: (Int, StudyTapeItem) -> Unit,
+    val onMoveImageToPage: (Int, Int, ImageNoteItem) -> Unit,
+    val onMoveTextToPage: (Int, Int, TextNoteItem) -> Unit,
+    val onMoveTapeToPage: (Int, Int, StudyTapeItem) -> Unit
+)
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+internal fun resolveDisplayName(context: Context, uri: Uri): String {
+    val queried = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) cursor.getString(idx) else null
+            } else null
+        }
+    }.getOrNull()
+
+    val rawName = queried?.takeIf { it.isNotBlank() }
+        ?: uri.lastPathSegment?.substringAfterLast('/')
+        ?: "Adsız Belge"
+
+    return rawName.removeSuffix(".pdf").removeSuffix(".PDF")
+}
+
+private fun formatRelativeTime(timestampMs: Long): String {
+    if (timestampMs <= 0L) return ""
+    val diffMs = System.currentTimeMillis() - timestampMs
+    val minutes = diffMs / 60_000L
+    val hours = minutes / 60L
+    val days = hours / 24L
+    return when {
+        minutes < 1L -> "Az önce"
+        minutes < 60L -> "$minutes dk önce"
+        hours < 24L -> "$hours saat önce"
+        days == 1L -> "Dün"
+        days < 7L -> "$days gün önce"
+        else -> SimpleDateFormat("d MMM", Locale("tr", "TR")).format(Date(timestampMs))
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    var keepImmersive: Boolean = false
+
+    private fun updateStylusButtonState(ev: MotionEvent?) {
+        if (ev == null) return
+        val hasStylus = (0 until ev.pointerCount).any { idx ->
+            val tt = ev.getToolType(idx)
+            tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER
+        }
+        if (hasStylus) {
+            val mask = MotionEvent.BUTTON_STYLUS_PRIMARY or
+                    MotionEvent.BUTTON_STYLUS_SECONDARY or
+                    MotionEvent.BUTTON_SECONDARY or
+                    MotionEvent.BUTTON_TERTIARY
+            val isEraserTip = (0 until ev.pointerCount).any { ev.getToolType(it) == MotionEvent.TOOL_TYPE_ERASER }
+            StylusHardwareState.isSideButtonPressed = isEraserTip || ((ev.buttonState and mask) != 0)
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        updateStylusButtonState(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent?): Boolean {
+        updateStylusButtonState(ev)
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF121214)) {
+                    TipPdfApp()
+                }
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && keepImmersive) {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+}
+
+@Composable
+private fun ReaderWindowEffects(immersive: Boolean, keepScreenOn: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(view, immersive, keepScreenOn) {
+        val activity = view.context.findActivity()
+        (activity as? MainActivity)?.keepImmersive = immersive
+        val window = activity?.window
+        if (window != null) {
+            if (keepScreenOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (immersive) controller.hide(WindowInsetsCompat.Type.systemBars())
+            else controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            val act = view.context.findActivity()
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (immersive) {
+                (act as? MainActivity)?.keepImmersive = false
+                act?.window?.let { w -> WindowCompat.getInsetsController(w, view).show(WindowInsetsCompat.Type.systemBars()) }
+            }
+        }
+    }
+}
+
+class PdfController(context: Context, uri: Uri) {
+    private val lock = Any()
+    private var isClosed = false
+    private val fileDescriptor: ParcelFileDescriptor =
+        context.contentResolver.openFileDescriptor(uri, "r") ?: throw IllegalStateException("PDF dosyası okunamadı.")
+    private val renderer: PdfRenderer = PdfRenderer(fileDescriptor)
+
+    val pageCount: Int = renderer.pageCount
+
+    val defaultAspectRatio: Float = if (pageCount > 0) {
+        renderer.openPage(0).use { page ->
+            if (page.height > 0) page.width.toFloat() / page.height.toFloat() else 0.707f
+        }
+    } else 0.707f
+
+    private val maxMemoryKb = (Runtime.getRuntime().maxMemory() / 1024).toInt()
+    private val cacheSizeKb = (maxMemoryKb / 5).coerceAtLeast(24 * 1024)
+    private val thumbCacheSizeKb = (maxMemoryKb / 12).coerceIn(8 * 1024, 24 * 1024)
+
+    private val bitmapCache = object : LruCache<String, Bitmap>(cacheSizeKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+
+    private val thumbCache = object : LruCache<Int, Bitmap>(thumbCacheSizeKb) {
+        override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount / 1024
+    }
+
+    fun getCachedPage(pageIndex: Int, preserveImagesDark: Boolean): Bitmap? {
+        if (pageIndex !in 0 until pageCount) return null
+        return bitmapCache.get(if (preserveImagesDark) "${pageIndex}_ANATOMY_V2" else "${pageIndex}_BASE")
+    }
+
+    fun getCachedThumb(pageIndex: Int): Bitmap? = if (pageIndex in 0 until pageCount) thumbCache.get(pageIndex) else null
+
+    suspend fun renderThumbnail(pageIndex: Int, targetWidthPx: Int = 340): Bitmap? =
+        withContext(Dispatchers.IO) {
+            if (pageIndex !in 0 until pageCount) return@withContext null
+            thumbCache.get(pageIndex)?.let { return@withContext it }
+            synchronized(lock) {
+                if (isClosed || pageIndex !in 0 until pageCount) return@withContext null
+                thumbCache.get(pageIndex)?.let { return@withContext it }
+                renderer.openPage(pageIndex).use { page ->
+                    val aspect = page.height.toFloat() / page.width.toFloat()
+                    val w = targetWidthPx.coerceIn(180, 420)
+                    val h = (w * aspect).roundToInt().coerceIn(100, 620)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(AndroidColor.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    thumbCache.put(pageIndex, bmp)
+                    bmp
+                }
+            }
+        }
+
+    private fun renderBasePageLocked(pageIndex: Int, targetWidthPx: Int): Bitmap? {
+        val baseKey = "${pageIndex}_BASE"
+        bitmapCache.get(baseKey)?.let { return it }
+        if (isClosed || pageIndex !in 0 until pageCount) return null
+        return renderer.openPage(pageIndex).use { page ->
+            val aspectRatio = page.height.toFloat() / page.width.toFloat()
+            var width = targetWidthPx.coerceIn(1080, 2400)
+            var height = (width * aspectRatio).roundToInt().coerceAtLeast(1)
+            if (height > 2800) {
+                height = 2800
+                width = (height / aspectRatio).roundToInt().coerceAtLeast(1)
+            }
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(AndroidColor.WHITE)
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            bitmapCache.put(baseKey, bitmap)
+            bitmap
+        }
+    }
+
+    suspend fun renderPage(pageIndex: Int, targetWidthPx: Int, preserveImagesDark: Boolean): Bitmap? =
+        withContext(Dispatchers.IO) {
+            if (pageIndex !in 0 until pageCount) return@withContext null
+            val targetKey = if (preserveImagesDark) "${pageIndex}_ANATOMY_V2" else "${pageIndex}_BASE"
+            bitmapCache.get(targetKey)?.let { return@withContext it }
+
+            val baseBitmap = synchronized(lock) { renderBasePageLocked(pageIndex, targetWidthPx) } ?: return@withContext null
+            if (!preserveImagesDark) return@withContext baseBitmap
+
+            val processed = applyAnatomyDarkMode(baseBitmap)
+            synchronized(lock) { if (!isClosed) bitmapCache.put(targetKey, processed) }
+            processed
+        }
+
+    suspend fun ensureThumbnail(context: Context, uriString: String): String? =
+        withContext(Dispatchers.IO) {
+            val dir = File(context.filesDir, "pdf_thumbs").apply { mkdirs() }
+            val outFile = File(dir, "thumb_${uriString.hashCode().toUInt().toString(16)}.jpg")
+            if (outFile.exists() && outFile.length() > 0L) return@withContext outFile.absolutePath
+
+            val thumbBitmap = synchronized(lock) {
+                if (isClosed || pageCount <= 0) return@synchronized null
+                renderer.openPage(0).use { page ->
+                    val aspect = page.height.toFloat() / page.width.toFloat()
+                    val w = 360
+                    val h = (w * aspect).roundToInt().coerceIn(180, 540)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(AndroidColor.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bmp
+                }
+            } ?: return@withContext null
+
+            val saved = runCatching {
+                FileOutputStream(outFile).use { fos -> thumbBitmap.compress(Bitmap.CompressFormat.JPEG, 82, fos) }
+                outFile.absolutePath
+            }.getOrNull()
+
+            thumbBitmap.recycle()
+            saved
+        }
+
+    fun close() {
+        synchronized(lock) {
+            if (!isClosed) {
+                isClosed = true
+                bitmapCache.evictAll()
+                thumbCache.evictAll()
+                renderer.close()
+                fileDescriptor.close()
+            }
+        }
+    }
+}
+
+private fun invertLightnessPreserveHue(pixel: Int): Int {
+    val r = ((pixel ushr 16) and 0xFF) / 255f
+    val g = ((pixel ushr 8) and 0xFF) / 255f
+    val b = (pixel and 0xFF) / 255f
+    val maxC = max(r, max(g, b))
+    val minC = min(r, min(g, b))
+    val l = (maxC + minC) * 0.5f
+    val d = maxC - minC
+    val newL = 0.08f + (1f - l) * 0.83f
+    if (d < 0.0001f) {
+        val v = (newL * 255f).roundToInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+    }
+    val s = if (l > 0.5f) d / (2f - maxC - minC) else d / (maxC + minC)
+    val h = when (maxC) {
+        r -> ((g - b) / d + (if (g < b) 6f else 0f)) / 6f
+        g -> ((b - r) / d + 2f) / 6f
+        else -> ((r - g) / d + 4f) / 6f
+    }
+    val q = if (newL < 0.5f) newL * (1f + s) else newL + s - newL * s
+    val p = 2f * newL - q
+    fun hueToRgb(tRaw: Float): Int {
+        var t = tRaw
+        if (t < 0f) t += 1f
+        if (t > 1f) t -= 1f
+        val v = when {
+            t < 1f / 6f -> p + (q - p) * 6f * t
+            t < 0.5f -> q
+            t < 2f / 3f -> p + (q - p) * (2f / 3f - t) * 6f
+            else -> p
+        }
+        return (v * 255f).roundToInt().coerceIn(0, 255)
+    }
+    return (0xFF shl 24) or (hueToRgb(h + 1f / 3f) shl 16) or (hueToRgb(h) shl 8) or hueToRgb(h - 1f / 3f)
+}
+
+private fun applyAnatomyDarkMode(source: Bitmap): Bitmap {
+    val width = source.width
+    val height = source.height
+    val origPixels = IntArray(width * height)
+    source.getPixels(origPixels, 0, width, 0, 0, width, height)
+
+    var lumSum = 0L
+    var lumSamples = 0
+    var sy = 0
+    while (sy < height) {
+        val rowOff = sy * width
+        var sx = 0
+        while (sx < width) {
+            val p = origPixels[rowOff + sx]
+            lumSum += (((p ushr 16) and 0xFF) * 77 + ((p ushr 8) and 0xFF) * 150 + (p and 0xFF) * 29) ushr 8
+            lumSamples++
+            sx += 10
+        }
+        sy += 10
+    }
+    if (lumSamples > 0 && (lumSum / lumSamples) < 115L) return source
+
+    val cellSize = (min(width, height) / 90).coerceIn(8, 16)
+    val cols = (width + cellSize - 1) / cellSize
+    val rows = (height + cellSize - 1) / cellSize
+    val totalCells = rows * cols
+    val marginC = max(1, cols / 45)
+    val marginR = max(1, rows / 45)
+    val candidate = BooleanArray(totalCells)
+    val strong = BooleanArray(totalCells)
+
+    for (row in marginR until (rows - marginR)) {
+        val yStart = row * cellSize
+        val yEnd = min(yStart + cellSize, height)
+        for (col in marginC until (cols - marginC)) {
+            val xStart = col * cellSize
+            val xEnd = min(xStart + cellSize, width)
+            var sampled = 0; var chromatic = 0; var midtone = 0
+            var y = yStart
+            while (y < yEnd) {
+                val rowOff = y * width
+                var x = xStart
+                while (x < xEnd) {
+                    val p = origPixels[rowOff + x]
+                    val r = (p ushr 16) and 0xFF; val g = (p ushr 8) and 0xFF; val b = p and 0xFF
+                    val lum = (r * 77 + g * 150 + b * 29) ushr 8
+                    if (max(r, max(g, b)) - min(r, min(g, b)) > 20 && lum < 246) chromatic++
+                    if (lum in 38..218) midtone++
+                    sampled++; x += 2
+                }
+                y += 2
+            }
+            if (sampled > 0) {
+                val isStrong = (chromatic * 100 >= sampled * 12) || (midtone * 100 >= sampled * 36)
+                val isSchematic = chromatic >= 2 && (chromatic * 100 >= sampled * 3)
+                if (isStrong || isSchematic) {
+                    val idx = row * cols + col
+                    candidate[idx] = true
+                    if (isStrong) strong[idx] = true
+                }
+            }
+        }
+    }
+
+    val dilated = BooleanArray(totalCells)
+    for (r in 0 until rows) {
+        for (c in 0 until cols) {
+            if (!candidate[r * cols + c]) continue
+            for (nr in max(0, r - 2)..min(rows - 1, r + 2)) {
+                val off = nr * cols
+                for (nc in max(0, c - 2)..min(cols - 1, c + 2)) dilated[off + nc] = true
+            }
+        }
+    }
+
+    val visited = BooleanArray(totalCells)
+    val queue = IntArray(totalCells)
+    val preservedRects = ArrayList<IntArray>()
+
+    for (start in 0 until totalCells) {
+        if (!dilated[start] || visited[start]) continue
+        var head = 0; var tail = 0
+        queue[tail++] = start; visited[start] = true
+        var minR = rows; var maxR = -1; var minC = cols; var maxC = -1; var candCount = 0; var strongCount = 0
+
+        while (head < tail) {
+            val cur = queue[head++]
+            val cr = cur / cols; val cc = cur % cols
+            if (candidate[cur]) {
+                candCount++; if (strong[cur]) strongCount++
+                if (cr < minR) minR = cr; if (cr > maxR) maxR = cr
+                if (cc < minC) minC = cc; if (cc > maxC) maxC = cc
+            }
+            for (dr in -1..1) {
+                val nr = cr + dr
+                if (nr !in 0 until rows) continue
+                for (dc in -1..1) {
+                    if (dr == 0 && dc == 0) continue
+                    val nc = cc + dc
+                    if (nc !in 0 until cols) continue
+                    val nIdx = nr * cols + nc
+                    if (dilated[nIdx] && !visited[nIdx]) { visited[nIdx] = true; queue[tail++] = nIdx }
+                }
+            }
+        }
+
+        if (maxR < minR || maxC < minC) continue
+        val boxW = maxC - minC + 1; val boxH = maxR - minR + 1
+        if (boxH < 4 || boxW < 4 || candCount < 10) continue
+        if (boxW > cols * 0.85f && boxH < rows * 0.14f) continue
+        if (boxH > rows * 0.85f && boxW < cols * 0.12f) continue
+        if (strongCount < 6 && candCount.toFloat() / (boxW * boxH) < 0.06f) continue
+
+        preservedRects.add(
+            intArrayOf(
+                (minC * cellSize - 4).coerceIn(0, width - 1),
+                (minR * cellSize - 4).coerceIn(0, height - 1),
+                ((maxC + 1) * cellSize + 4).coerceIn(0, width),
+                ((maxR + 1) * cellSize + 4).coerceIn(0, height)
+            )
+        )
+    }
+
+    val outPixels = IntArray(width * height) { i -> invertLightnessPreserveHue(origPixels[i]) }
+    for (rect in preservedRects) {
+        for (y in rect[1] until rect[3]) {
+            val rowOff = y * width
+            for (x in rect[0] until rect[2]) {
+                val p = origPixels[rowOff + x]
+                val r = (((p ushr 16) and 0xFF) * 235) ushr 8
+                val g = (((p ushr 8) and 0xFF) * 235) ushr 8
+                val b = ((p and 0xFF) * 235) ushr 8
+                outPixels[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+    }
+    return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply { setPixels(outPixels, 0, width, 0, 0, width, height) }
+}
+
+@Composable
+fun TipPdfApp() {
+    val context = LocalContext.current
+
+    var activeUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeNotebookId by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeTitle by rememberSaveable { mutableStateOf("") }
+    var activePageIndex by rememberSaveable { mutableIntStateOf(0) }
+    var darkModeName by rememberSaveable { mutableStateOf(DarkMode.LIGHT.name) }
+    var fitModeName by rememberSaveable { mutableStateOf(FitMode.FIT_PAGE.name) }
+    var viewModeName by rememberSaveable { mutableStateOf(ViewMode.CONTINUOUS.name) }
+    var showControls by rememberSaveable { mutableStateOf(false) }
+
+    var recentPdfs by remember { mutableStateOf(RecentPdfStore.load(context)) }
+    var notebooks by remember { mutableStateOf(InfiniteNotebookStore.loadList(context)) }
+    var viewerSettings by remember { mutableStateOf(ViewerSettingsStore.load(context)) }
+    var drawingConfig by remember { mutableStateOf(DrawingConfigStore.load(context)) }
+
+    var pendingPhotoUris by remember { mutableStateOf<List<Uri>?>(null) }
+    var showConverterSheet by remember { mutableStateOf(false) }
+    var showNotebookCreator by remember { mutableStateOf(false) }
+
+    val darkMode = DarkMode.fromName(darkModeName)
+    val fitMode = FitMode.fromName(fitModeName)
+    val viewMode = ViewMode.fromName(viewModeName)
+
+    fun updateSettings(newSettings: ViewerSettings) {
+        viewerSettings = newSettings
+        ViewerSettingsStore.save(context, newSettings)
+    }
+
+    fun updateDrawingConfig(newConfig: DrawingConfig) {
+        drawingConfig = newConfig
+        DrawingConfigStore.save(context, newConfig)
+    }
+
+    fun openPdfUri(uri: Uri, startPage: Int? = null, knownTitle: String? = null) {
+        val uriStr = uri.toString()
+        val title = knownTitle?.takeIf { it.isNotBlank() } ?: resolveDisplayName(context, uri)
+        val existing = recentPdfs.firstOrNull { it.uriString == uriStr }
+        recentPdfs = RecentPdfStore.recordOpen(context, uriStr, title)
+        activeNotebookId = null
+        activeTitle = title
+        activePageIndex = startPage ?: existing?.lastPage ?: 0
+        showControls = false
+        activeUriString = uriStr
+    }
+
+    val pdfPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: SecurityException) {}
+            openPdfUri(uri)
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNotEmpty()) pendingPhotoUris = uris
+    }
+
+    val activeNotebook = remember(activeNotebookId, notebooks) {
+        activeNotebookId?.let { id -> notebooks.firstOrNull { it.id == id } }
+    }
+    val currentUriStr = activeUriString
+
+    when {
+        activeNotebook != null -> {
+            ReaderWindowEffects(immersive = false, keepScreenOn = viewerSettings.keepScreenOn)
+            InfiniteNotebookScreen(
+                meta = activeNotebook,
+                drawingConfig = drawingConfig,
+                onUpdateDrawingConfig = { updateDrawingConfig(it) },
+                onOpenExportedPdf = { uri, title ->
+                    notebooks = InfiniteNotebookStore.loadList(context)
+                    openPdfUri(uri, startPage = 0, knownTitle = title)
+                },
+                onClose = {
+                    activeNotebookId = null
+                    notebooks = InfiniteNotebookStore.loadList(context)
+                }
+            )
+        }
+
+        currentUriStr != null -> {
+            BackHandler { activeUriString = null }
+            key(currentUriStr) {
+                PdfReaderScreen(
+                    uriString = currentUriStr,
+                    title = activeTitle,
+                    initialPageIndex = activePageIndex,
+                    darkMode = darkMode,
+                    fitMode = fitMode,
+                    viewMode = viewMode,
+                    viewerSettings = viewerSettings,
+                    drawingConfig = drawingConfig,
+                    showControls = showControls,
+                    onSetShowControls = { showControls = it },
+                    onToggleControls = { showControls = !showControls },
+                    onChangeDarkMode = { darkModeName = darkMode.next().name },
+                    onToggleFitMode = { fitModeName = fitMode.toggle().name },
+                    onToggleViewMode = { viewModeName = viewMode.toggle().name },
+                    onUpdateSettings = { updateSettings(it) },
+                    onUpdateDrawingConfig = { updateDrawingConfig(it) },
+                    onPickNewPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                    onOpenExportedPdf = { uri, title -> openPdfUri(uri, startPage = 0, knownTitle = title) },
+                    onClose = { activeUriString = null },
+                    onRemoveBrokenRecent = {
+                        recentPdfs = RecentPdfStore.remove(context, currentUriStr)
+                        activeUriString = null
+                    },
+                    onMetadataReady = { pageCount, thumbPath ->
+                        recentPdfs = RecentPdfStore.updateMetadata(context, currentUriStr, pageCount, thumbPath)
+                    },
+                    onPageChanged = { pageIdx, pageCount ->
+                        activePageIndex = pageIdx
+                        recentPdfs = RecentPdfStore.updateProgress(context, currentUriStr, pageIdx, pageCount)
+                    }
+                )
+            }
+        }
+
+        else -> {
+            ReaderWindowEffects(immersive = false, keepScreenOn = false)
+            HomeLibraryScreen(
+                recentPdfs = recentPdfs,
+                notebooks = notebooks,
+                onPickNewPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                onCreateNotebook = { showNotebookCreator = true },
+                onOpenNotebook = { nb -> activeNotebookId = nb.id },
+                onDeleteNotebook = { nb -> notebooks = InfiniteNotebookStore.delete(context, nb.id) },
+                onStartPhotoToPdf = { photoPickerLauncher.launch("image/*") },
+                onOpenConverter = { showConverterSheet = true },
+                onOpenRecent = { item -> openPdfUri(Uri.parse(item.uriString), startPage = item.lastPage, knownTitle = item.title) },
+                onRemoveRecent = { item -> recentPdfs = RecentPdfStore.remove(context, item.uriString) }
+            )
+
+            if (showNotebookCreator) {
+                InfiniteNotebookCreatorDialog(
+                    onDismiss = { showNotebookCreator = false },
+                    onCreated = { created ->
+                        showNotebookCreator = false
+                        notebooks = InfiniteNotebookStore.loadList(context)
+                        activeNotebookId = created.id
+                    }
+                )
+            }
+
+            val photos = pendingPhotoUris
+            if (photos != null) {
+                PhotoToPdfDialog(
+                    initialUris = photos,
+                    onDismiss = { pendingPhotoUris = null },
+                    onOpenGeneratedPdf = { uri, title ->
+                        pendingPhotoUris = null
+                        openPdfUri(uri = uri, startPage = 0, knownTitle = title)
+                    }
+                )
+            }
+
+            if (showConverterSheet) {
+                PdfConverterSheet(
+                    recentPdfs = recentPdfs,
+                    onDismiss = { showConverterSheet = false },
+                    onOpenGeneratedPdf = { uri, title ->
+                        showConverterSheet = false
+                        openPdfUri(uri = uri, startPage = 0, knownTitle = title)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HomeLibraryScreen(
+    recentPdfs: List<RecentPdf>,
+    notebooks: List<InfiniteNotebookMeta>,
+    onPickNewPdf: () -> Unit,
+    onCreateNotebook: () -> Unit,
+    onOpenNotebook: (InfiniteNotebookMeta) -> Unit,
+    onDeleteNotebook: (InfiniteNotebookMeta) -> Unit,
+    onStartPhotoToPdf: () -> Unit,
+    onOpenConverter: () -> Unit,
+    onOpenRecent: (RecentPdf) -> Unit,
+    onRemoveRecent: (RecentPdf) -> Unit
+) {
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    val filteredPdfs = remember(recentPdfs, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) recentPdfs else recentPdfs.filter { it.title.contains(q, ignoreCase = true) }
+    }
+
+    Scaffold(
+        containerColor = Color(0xFF121214),
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF121214), titleContentColor = Color.White),
+                title = {
+                    Column {
+                        Text("uPDF", fontWeight = FontWeight.Bold, fontSize = 22.sp)
+                        Text("Tıp Çalışma & Not Alanı", fontSize = 12.sp, color = Color(0xFF9E9EA8))
+                    }
+                },
+                actions = {
+                    Button(onClick = onPickNewPdf, shape = RoundedCornerShape(12.dp), modifier = Modifier.padding(end = 12.dp)) {
+                        Text("+ PDF Aç", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 185.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.fillMaxSize().padding(innerPadding)
+        ) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                QuickToolsRow(onCreateNotebook, onStartPhotoToPdf, onOpenConverter)
+            }
+
+            if (notebooks.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Sonsuz Not Defterlerim", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White)
+                            Text("${notebooks.size} defter", fontSize = 13.sp, color = Color(0xFF9E9EA8))
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items(notebooks, key = { it.id }) { nb ->
+                                NotebookShelfCard(nb, onOpen = { onOpenNotebook(nb) }, onDelete = { onDeleteNotebook(nb) })
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (recentPdfs.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(modifier = Modifier.fillMaxWidth().padding(top = 28.dp), contentAlignment = Alignment.Center) {
+                        Surface(shape = RoundedCornerShape(24.dp), color = Color(0xFF1E1F24), modifier = Modifier.widthIn(max = 480.dp)) {
+                            Column(modifier = Modifier.padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(60.dp)) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text("PDF", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(16.dp))
+                                Text("Henüz PDF Açmadın", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color.White)
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text("Ders slaytı açabilir veya yukarıdan sonsuz akışlı not defteri oluşturup hemen yazmaya başlayabilirsin.", style = MaterialTheme.typography.bodyMedium, color = Color(0xFFB4B4BE))
+                                Spacer(modifier = Modifier.height(20.dp))
+                                Button(onClick = onPickNewPdf, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                                    Text("Cihazdan PDF Seç", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (recentPdfs.size >= 2) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            placeholder = { Text("Son açılanlarda ara (örn. anatomi, kurul)...") },
+                            trailingIcon = { if (searchQuery.isNotEmpty()) TextButton(onClick = { searchQuery = "" }) { Text("Temizle") } },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                if (searchQuery.isBlank() && recentPdfs.isNotEmpty()) {
+                    val latest = recentPdfs.first()
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        ContinueReadingCard(item = latest, onClick = { onOpenRecent(latest) })
+                    }
+                }
+
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Row(modifier = Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (searchQuery.isBlank()) "Son Açılan PDF'ler" else "Arama Sonuçları", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White)
+                        Text("${filteredPdfs.size} belge", fontSize = 13.sp, color = Color(0xFF9E9EA8))
+                    }
+                }
+
+                if (filteredPdfs.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Box(modifier = Modifier.fillMaxWidth().padding(vertical = 36.dp), contentAlignment = Alignment.Center) {
+                            Text("\"$searchQuery\" ile eşleşen belge bulunamadı.", color = Color(0xFF9E9EA8))
+                        }
+                    }
+                } else {
+                    items(filteredPdfs, key = { it.uriString }) { item ->
+                        RecentPdfCard(item, onOpen = { onOpenRecent(item) }, onRemove = { onRemoveRecent(item) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NotebookShelfCard(meta: InfiniteNotebookMeta, onOpen: () -> Unit, onDelete: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1D1F28)),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        shape = RoundedCornerShape(15.dp),
+        modifier = Modifier.width(185.dp).clickable(onClick = onOpen)
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier.size(26.dp).clip(RoundedCornerShape(7.dp)).background(Color(meta.paperTheme.bgArgb))
+                        .border(1.dp, Color.White.copy(alpha = 0.3f), RoundedCornerShape(7.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("∞", color = if (meta.paperTheme == NotebookPaperTheme.DARK) Color.White else Color(0xFF1E222B), fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(meta.template.label, color = Color(0xFFFFB74D), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(meta.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.heightIn(min = 36.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(formatRelativeTime(meta.updatedMs), fontSize = 11.sp, color = Color(0xFF9494A0))
+                TextButton(onClick = onDelete, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp), modifier = Modifier.height(26.dp)) {
+                    Text("Sil", fontSize = 11.sp, color = Color(0xFFCF7B7B))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickToolsRow(onCreateNotebook: () -> Unit, onStartPhotoToPdf: () -> Unit, onOpenConverter: () -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        QuickToolCard("∞", "Not Defteri", "Sonsuz akışlı defter", Color(0xFFE67E22), onCreateNotebook, Modifier.weight(1f))
+        QuickToolCard("IMG", "Foto → PDF", "Fotoğrafları PDF yap", Color(0xFF3A7BD5), onStartPhotoToPdf, Modifier.weight(1f))
+        QuickToolCard("⇄", "Dönüştür", "Görsel, ZIP, Birleştir", Color(0xFF2E9E6F), onOpenConverter, Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun QuickToolCard(badge: String, title: String, subtitle: String, accentColor: Color, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1B1D24)),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier.clickable(onClick = onClick)
+    ) {
+        Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Surface(color = accentColor.copy(alpha = 0.2f), shape = RoundedCornerShape(10.dp), modifier = Modifier.size(38.dp)) {
+                Box(contentAlignment = Alignment.Center) { Text(badge, color = accentColor, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp) }
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, color = Color(0xFF9E9EA8), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContinueReadingCard(item: RecentPdf, onClick: () -> Unit) {
+    val progress = if (item.pageCount > 0) ((item.lastPage + 1).toFloat() / item.pageCount).coerceIn(0f, 1f) else 0f
+    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1D2029)), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            PdfThumbnailBox(item.thumbPath, Modifier.width(84.dp).height(106.dp).clip(RoundedCornerShape(10.dp)))
+            Spacer(modifier = Modifier.width(16.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("KALDIĞIN YERDEN DEVAM ET", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(item.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Spacer(modifier = Modifier.height(10.dp))
+                if (item.pageCount > 0) {
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)))
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    val info = buildString {
+                        if (item.pageCount > 0) append("Sayfa ${item.lastPage + 1} / ${item.pageCount}")
+                        val rel = formatRelativeTime(item.lastOpenedMs)
+                        if (rel.isNotEmpty()) { if (isNotEmpty()) append(" • "); append(rel) }
+                    }
+                    Text(info, fontSize = 12.sp, color = Color(0xFFB0B0BA))
+                    FilledTonalButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)) { Text("Devam Et", fontSize = 13.sp) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentPdfCard(item: RecentPdf, onOpen: () -> Unit, onRemove: () -> Unit) {
+    val progress = if (item.pageCount > 0) ((item.lastPage + 1).toFloat() / item.pageCount).coerceIn(0f, 1f) else 0f
+    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1D22)), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Box(modifier = Modifier.fillMaxWidth().height(145.dp).clip(RoundedCornerShape(10.dp))) {
+                PdfThumbnailBox(item.thumbPath, Modifier.fillMaxSize())
+                if (item.pageCount > 0) {
+                    Surface(color = Color.Black.copy(alpha = 0.72f), shape = RoundedCornerShape(8.dp), modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)) {
+                        Text("${item.lastPage + 1}/${item.pageCount}", color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp))
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(item.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.heightIn(min = 38.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+            if (item.pageCount > 0) {
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)))
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(formatRelativeTime(item.lastOpenedMs), fontSize = 11.sp, color = Color(0xFF9494A0), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                TextButton(onClick = onRemove, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(28.dp)) {
+                    Text("Kaldır", fontSize = 11.sp, color = Color(0xFFCF7B7B))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfThumbnailBox(thumbPath: String?, modifier: Modifier = Modifier) {
+    var bitmap by remember(thumbPath) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(thumbPath) {
+        bitmap = if (thumbPath != null) withContext(Dispatchers.IO) { runCatching { BitmapFactory.decodeFile(thumbPath) }.getOrNull() } else null
+    }
+    Box(modifier = modifier.background(Color(0xFF2B2D35)), contentAlignment = Alignment.Center) {
+        val bmp = bitmap
+        if (bmp != null) Image(bitmap = bmp.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        else Text("PDF", color = Color(0xFF8E909C), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PdfReaderScreen(
+    uriString: String,
+    title: String,
+    initialPageIndex: Int,
+    darkMode: DarkMode,
+    fitMode: FitMode,
+    viewMode: ViewMode,
+    viewerSettings: ViewerSettings,
+    drawingConfig: DrawingConfig,
+    showControls: Boolean,
+    onSetShowControls: (Boolean) -> Unit,
+    onToggleControls: () -> Unit,
+    onChangeDarkMode: () -> Unit,
+    onToggleFitMode: () -> Unit,
+    onToggleViewMode: () -> Unit,
+    onUpdateSettings: (ViewerSettings) -> Unit,
+    onUpdateDrawingConfig: (DrawingConfig) -> Unit,
+    onPickNewPdf: () -> Unit,
+    onOpenExportedPdf: (Uri, String) -> Unit,
+    onClose: () -> Unit,
+    onRemoveBrokenRecent: () -> Unit,
+    onMetadataReady: (pageCount: Int, thumbPath: String?) -> Unit,
+    onPageChanged: (pageIndex: Int, pageCount: Int) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pdfUri = remember(uriString) { Uri.parse(uriString) }
+
+    val annotationState = rememberPdfAnnotationState(uriString)
+    val stylusTracker = remember { StylusTracker() }
+    val pageLocator = remember { ViewportPageLocator() }
+
+    var activeToolName by rememberSaveable { mutableStateOf(DrawingTool.NONE.name) }
+    var stylusOnly by rememberSaveable { mutableStateOf(true) }
+    var penColorIdx by rememberSaveable { mutableIntStateOf(0) }
+    var highlighterColorIdx by rememberSaveable { mutableIntStateOf(0) }
+    var penSizeIdx by rememberSaveable { mutableIntStateOf(1) }
+    var highlighterSizeIdx by rememberSaveable { mutableIntStateOf(1) }
+    var activeTapeColorArgb by rememberSaveable { mutableIntStateOf(OverlayPalettes.tapeColors[0]) }
+    var activeTapeOpacity by rememberSaveable { mutableFloatStateOf(1f) }
+
+    var editingColorSlot by remember { mutableStateOf<Pair<Boolean, Int>?>(null) }
+    var editingSizeSlot by remember { mutableStateOf<Pair<Boolean, Int>?>(null) }
+    var cropEditRequest by remember { mutableStateOf<Pair<Int, ImageNoteItem>?>(null) }
+    var pendingImageAnchor by remember { mutableStateOf<SpawnAnchor?>(null) }
+    var showLayerDialog by remember { mutableStateOf(false) }
+    var selectedOverlayId by remember { mutableStateOf<Long?>(null) }
+    var revealedTapeIds by remember { mutableStateOf(emptySet<Long>()) }
+    var textEditorRequest by remember { mutableStateOf<TextEditorRequest?>(null) }
+    var showExportDialog by remember { mutableStateOf(false) }
+    var lastTapeToggleMs by remember { mutableLongStateOf(0L) }
+
+    val activeTool = DrawingTool.fromName(activeToolName)
+    val safePenColorIdx = penColorIdx.coerceIn(0, drawingConfig.penColors.lastIndex)
+    val safeHlColorIdx = highlighterColorIdx.coerceIn(0, drawingConfig.highlighterColors.lastIndex)
+    val safePenSizeIdx = penSizeIdx.coerceIn(0, drawingConfig.penWidths.lastIndex)
+    val safeHlSizeIdx = highlighterSizeIdx.coerceIn(0, drawingConfig.highlighterWidths.lastIndex)
+
+    val penColorArgb = drawingConfig.penColors[safePenColorIdx]
+    val highlighterColorArgb = drawingConfig.highlighterColors[safeHlColorIdx]
+    val penWidthNorm = drawingConfig.penWidths[safePenSizeIdx]
+    val highlighterWidthNorm = drawingConfig.highlighterWidths[safeHlSizeIdx]
+
+    val selectedTapeEntry = if (activeTool == DrawingTool.TAPE) {
+        selectedOverlayId?.let { annotationState.findStudyTape(it) }
+    } else null
+
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
+    var showGoToPageDialog by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showPageGrid by remember { mutableStateOf(false) }
+    var showClearPageDialog by remember { mutableStateOf(false) }
+
+    val jumpRequests = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
+
+    val pdfResult = remember(pdfUri) { runCatching { PdfController(context, pdfUri) } }
+    val controller = pdfResult.getOrNull()
+    val errorMessage = pdfResult.exceptionOrNull()?.localizedMessage
+
+    var currentPageIndex by remember {
+        mutableIntStateOf(
+            if (controller != null && controller.pageCount > 0) initialPageIndex.coerceIn(0, controller.pageCount - 1) else 0
+        )
+    }
+
+    val overlayImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val anchor = pendingImageAnchor ?: controller?.let {
+            pageLocator.resolveCenterAnchor(scale, offsetX, offsetY, currentPageIndex, it.defaultAspectRatio)
+        }
+        pendingImageAnchor = null
+        if (uri != null && anchor != null) {
+            val pageAspect = anchor.pageAspect.coerceIn(0.45f, 2.2f)
+            val scaleAtPick = anchor.scaleAtCapture.coerceAtLeast(1f)
+            scope.launch {
+                val imported = OverlayImageStore.importImage(context, uri) ?: return@launch
+                val (filePath, imgAspect) = imported
+                var wNorm = (0.42f / scaleAtPick).coerceIn(0.12f, 0.46f)
+                var hNorm = (wNorm * pageAspect / imgAspect).coerceIn(0.06f, 0.70f)
+                if (hNorm > 0.62f) {
+                    hNorm = 0.62f
+                    wNorm = (hNorm * imgAspect / pageAspect).coerceIn(0.10f, 0.85f)
+                }
+                val item = ImageNoteItem(
+                    id = nextUniqueId(),
+                    xNorm = (anchor.xNorm - wNorm * 0.5f).coerceIn(0.01f, (1f - wNorm).coerceAtLeast(0.01f)),
+                    yNorm = (anchor.yNorm - hNorm * 0.5f).coerceIn(0.01f, (1f - hNorm).coerceAtLeast(0.01f)),
+                    widthNorm = wNorm,
+                    heightNorm = hNorm,
+                    filePath = filePath
+                )
+                annotationState.addImageNote(anchor.pageIndex, item)
+                selectedOverlayId = item.id
+            }
+        }
+    }
+
+    LaunchedEffect(activeTool) {
+        selectedOverlayId = null
+        OverlayGestureState.selectedItemBoundsInRoot = null
+    }
+    DisposableEffect(Unit) {
+        onDispose { OverlayGestureState.selectedItemBoundsInRoot = null }
+    }
+
+    BackHandler(enabled = showPageGrid || activeTool != DrawingTool.NONE) {
+        when {
+            showPageGrid -> showPageGrid = false
+            activeTool != DrawingTool.NONE -> activeToolName = DrawingTool.NONE.name
+        }
+    }
+
+    ReaderWindowEffects(
+        immersive = controller != null &&
+                viewerSettings.immersiveMode &&
+                !showControls &&
+                !showGoToPageDialog &&
+                !showSettingsSheet &&
+                !showPageGrid &&
+                !showClearPageDialog &&
+                !showExportDialog &&
+                !showLayerDialog &&
+                cropEditRequest == null &&
+                textEditorRequest == null &&
+                editingColorSlot == null &&
+                editingSizeSlot == null,
+        keepScreenOn = controller != null && viewerSettings.keepScreenOn
+    )
+
+    DisposableEffect(controller) { onDispose { controller?.close() } }
+
+    LaunchedEffect(controller, uriString) {
+        if (controller != null) {
+            val thumbPath = controller.ensureThumbnail(context, uriString)
+            onMetadataReady(controller.pageCount, thumbPath)
+        }
+    }
+
+    fun resetZoom() {
+        scale = 1f; offsetX = 0f; offsetY = 0f
+    }
+
+    val safeToggleControls: () -> Unit = {
+        if (System.currentTimeMillis() - lastTapeToggleMs > 350L) onToggleControls()
+    }
+
+    val currentViewMode by rememberUpdatedState(viewMode)
+    val overlayCallbacks = remember(annotationState) {
+        OverlayCallbacks(
+            onSelectItem = { selectedOverlayId = it },
+            onToggleTapeReveal = { id ->
+                lastTapeToggleMs = System.currentTimeMillis()
+                revealedTapeIds = if (id in revealedTapeIds) revealedTapeIds - id else revealedTapeIds + id
+            },
+            onEditTextNote = { pIdx, note ->
+                textEditorRequest = TextEditorRequest(pIdx, existing = note, xNorm = note.xNorm, yNorm = note.yNorm)
+            },
+            onEditImageCrop = { pIdx, img ->
+                cropEditRequest = pIdx to img
+            },
+            onDuplicateImage = { pIdx, img ->
+                val copy = img.copy(
+                    id = nextUniqueId(),
+                    xNorm = (img.xNorm + 0.04f).coerceIn(0f, (1f - img.widthNorm).coerceAtLeast(0f)),
+                    yNorm = (img.yNorm + 0.04f).coerceIn(0f, (1f - img.heightNorm).coerceAtLeast(0f))
+                )
+                annotationState.addImageNote(pIdx, copy)
+                selectedOverlayId = copy.id
+            },
+            onDuplicateText = { pIdx, note ->
+                val copy = note.copy(
+                    id = nextUniqueId(),
+                    xNorm = (note.xNorm + 0.04f).coerceIn(0f, (1f - note.widthNorm).coerceAtLeast(0f)),
+                    yNorm = (note.yNorm + 0.04f).coerceIn(0f, 0.90f)
+                )
+                annotationState.addTextNote(pIdx, copy)
+                selectedOverlayId = copy.id
+            },
+            onDuplicateTape = { pIdx, tape ->
+                val copy = tape.copy(
+                    id = nextUniqueId(),
+                    xNorm = (tape.xNorm + 0.03f).coerceIn(0f, (1f - tape.widthNorm).coerceAtLeast(0f)),
+                    yNorm = (tape.yNorm + 0.05f).coerceIn(0f, (1f - tape.heightNorm).coerceAtLeast(0f))
+                )
+                annotationState.addStudyTape(pIdx, copy)
+                selectedOverlayId = copy.id
+            },
+            onMoveImageToPage = { fromPage, toPage, moved ->
+                annotationState.moveImageNoteToPage(fromPage, toPage, moved)
+                if (currentViewMode == ViewMode.SINGLE_PAGE) {
+                    resetZoom()
+                    jumpRequests.tryEmit(toPage)
+                }
+                selectedOverlayId = moved.id
+            },
+            onMoveTextToPage = { fromPage, toPage, moved ->
+                annotationState.moveTextNoteToPage(fromPage, toPage, moved)
+                if (currentViewMode == ViewMode.SINGLE_PAGE) {
+                    resetZoom()
+                    jumpRequests.tryEmit(toPage)
+                }
+                selectedOverlayId = moved.id
+            },
+            onMoveTapeToPage = { fromPage, toPage, moved ->
+                annotationState.moveStudyTapeToPage(fromPage, toPage, moved)
+                if (currentViewMode == ViewMode.SINGLE_PAGE) {
+                    resetZoom()
+                    jumpRequests.tryEmit(toPage)
+                }
+                selectedOverlayId = moved.id
+            }
+        )
+    }
+
+    LaunchedEffect(viewMode, viewerSettings.swipeDirection) {
+        pageLocator.pageCoords.clear()
+        resetZoom()
+    }
+    LaunchedEffect(viewerSettings.maxZoom) { if (scale > viewerSettings.maxZoom) resetZoom() }
+
+    val backgroundColor = if (darkMode != DarkMode.LIGHT) Color(0xFF101010) else Color(0xFF2B2B2B)
+    val allTapeIds = annotationState.allTapeIds()
+    val hasAnyTapes = allTapeIds.isNotEmpty()
+    val allTapesRevealed = hasAnyTapes && allTapeIds.all { it in revealedTapeIds }
+
+    Box(modifier = Modifier.fillMaxSize().background(backgroundColor)) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
+        ) {
+            val containerWidthDp = maxWidth
+            val containerHeightDp = maxHeight
+            val density = LocalDensity.current
+            val containerWidthPx = with(density) { containerWidthDp.toPx() }
+            val containerHeightPx = with(density) { containerHeightDp.toPx() }
+            val renderWidthPx = (containerWidthPx * 1.8f).roundToInt()
+
+            LaunchedEffect(containerWidthPx, containerHeightPx) {
+                pageLocator.viewerWidthPx = containerWidthPx
+                pageLocator.viewerHeightPx = containerHeightPx
+                resetZoom()
+            }
+
+            if (controller == null || controller.pageCount <= 0) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = if (controller == null) "Bu PDF dosyasına erişilemedi." else "Bu PDF dosyasında sayfa yok.",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    if (!errorMessage.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text("Dosya taşınmış, silinmiş veya erişim izni sona ermiş olabilir.", color = Color(0xFFB4B4BE), fontSize = 13.sp)
+                    }
+                    Spacer(modifier = Modifier.height(20.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(onClick = onRemoveBrokenRecent) { Text("Listeden Kaldır") }
+                        Button(onClick = onClose) { Text("Ana Sayfaya Dön") }
+                    }
+                }
+            } else {
+                when (viewMode) {
+                    ViewMode.CONTINUOUS -> {
+                        ContinuousPdfViewer(
+                            controller = controller,
+                            annotationState = annotationState,
+                            stylusTracker = stylusTracker,
+                            pageLocator = pageLocator,
+                            activeTool = activeTool,
+                            drawingConfig = drawingConfig,
+                            stylusOnly = stylusOnly,
+                            penColorArgb = penColorArgb,
+                            highlighterColorArgb = highlighterColorArgb,
+                            penWidthNorm = penWidthNorm,
+                            highlighterWidthNorm = highlighterWidthNorm,
+                            selectedOverlayId = selectedOverlayId,
+                            revealedTapeIds = revealedTapeIds,
+                            overlayCallbacks = overlayCallbacks,
+                            initialPageIndex = currentPageIndex,
+                            renderWidthPx = renderWidthPx,
+                            containerWidthDp = containerWidthDp,
+                            containerHeightDp = containerHeightDp,
+                            containerWidthPx = containerWidthPx,
+                            containerHeightPx = containerHeightPx,
+                            fitMode = fitMode,
+                            darkMode = darkMode,
+                            pageGapDp = viewerSettings.pageGap.dpValue,
+                            doubleTapZoom = viewerSettings.doubleTapZoom,
+                            maxZoom = viewerSettings.maxZoom,
+                            scale = scale,
+                            offsetX = offsetX,
+                            offsetY = offsetY,
+                            onTransformUpdate = { s, x, y -> scale = s; offsetX = x; offsetY = y },
+                            onToggleControls = safeToggleControls,
+                            jumpRequests = jumpRequests,
+                            onPageChanged = { idx ->
+                                currentPageIndex = idx
+                                onPageChanged(idx, controller.pageCount)
+                            }
+                        )
+                    }
+
+                    ViewMode.SINGLE_PAGE -> {
+                        key(viewerSettings.swipeDirection) {
+                            SinglePagePdfViewer(
+                                controller = controller,
+                                annotationState = annotationState,
+                                stylusTracker = stylusTracker,
+                                pageLocator = pageLocator,
+                                activeTool = activeTool,
+                                drawingConfig = drawingConfig,
+                                stylusOnly = stylusOnly,
+                                penColorArgb = penColorArgb,
+                                highlighterColorArgb = highlighterColorArgb,
+                                penWidthNorm = penWidthNorm,
+                                highlighterWidthNorm = highlighterWidthNorm,
+                                selectedOverlayId = selectedOverlayId,
+                                revealedTapeIds = revealedTapeIds,
+                                overlayCallbacks = overlayCallbacks,
+                                initialPageIndex = currentPageIndex,
+                                renderWidthPx = renderWidthPx,
+                                containerWidthDp = containerWidthDp,
+                                containerHeightDp = containerHeightDp,
+                                containerWidthPx = containerWidthPx,
+                                containerHeightPx = containerHeightPx,
+                                darkMode = darkMode,
+                                backgroundColor = backgroundColor,
+                                swipeDirection = viewerSettings.swipeDirection,
+                                doubleTapZoom = viewerSettings.doubleTapZoom,
+                                maxZoom = viewerSettings.maxZoom,
+                                scale = scale,
+                                offsetX = offsetX,
+                                offsetY = offsetY,
+                                onTransformUpdate = { s, x, y -> scale = s; offsetX = x; offsetY = y },
+                                onToggleControls = safeToggleControls,
+                                jumpRequests = jumpRequests,
+                                onPageChanged = { idx ->
+                                    currentPageIndex = idx
+                                    onPageChanged(idx, controller.pageCount)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Üst okuma menüsü
+        AnimatedVisibility(
+            visible = (showControls || controller == null) && !showPageGrid && activeTool == DrawingTool.NONE,
+            enter = slideInVertically { -it } + fadeIn(),
+            exit = slideOutVertically { -it } + fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xEB1C1C1E), titleContentColor = Color.White, actionIconContentColor = Color.White),
+                navigationIcon = { TextButton(onClick = onClose) { Text("←", color = Color.White, fontSize = 20.sp) } },
+                title = {
+                    Column {
+                        Text(title.ifBlank { "uPDF" }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (controller != null && controller.pageCount > 0) {
+                            Text("Sayfa ${currentPageIndex + 1} / ${controller.pageCount}", fontSize = 11.sp, color = Color(0xFFB4B4BE))
+                        }
+                    }
+                },
+                actions = {
+                    if (controller != null && controller.pageCount > 0) {
+                        TextButton(onClick = { onSetShowControls(false); activeToolName = DrawingTool.PEN.name }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("✎ Çiz", fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(onClick = { showPageGrid = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("⊞", fontSize = 18.sp) }
+                        TextButton(onClick = { resetZoom(); onToggleViewMode() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(viewMode.label) }
+                        if (viewMode == ViewMode.CONTINUOUS) {
+                            TextButton(onClick = { resetZoom(); onToggleFitMode() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(fitMode.label) }
+                        }
+                        TextButton(onClick = onChangeDarkMode, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(darkMode.label) }
+                        if (scale > 1.05f) {
+                            TextButton(onClick = { resetZoom() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("%100") }
+                        }
+                        TextButton(onClick = { showSettingsSheet = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("⚙", fontSize = 17.sp) }
+                    }
+                    FilledTonalButton(onClick = onPickNewPdf, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), modifier = Modifier.padding(end = 8.dp)) {
+                        Text("PDF Aç")
+                    }
+                }
+            )
+        }
+
+        // Sabit 'Bitti' butonlu araç çubuğu
+        AnimatedVisibility(
+            visible = controller != null && controller.pageCount > 0 && activeTool != DrawingTool.NONE && !showPageGrid,
+            enter = slideInVertically { -it } + fadeIn(),
+            exit = slideOutVertically { -it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .onGloballyPositioned { pageLocator.toolbarHeightPx = it.size.height.toFloat() }
+        ) {
+            if (controller != null && controller.pageCount > 0) {
+                DrawingToolbar(
+                    activeTool = activeTool,
+                    drawingConfig = drawingConfig,
+                    stylusOnly = stylusOnly,
+                    penColorIdx = safePenColorIdx,
+                    highlighterColorIdx = safeHlColorIdx,
+                    penSizeIdx = safePenSizeIdx,
+                    highlighterSizeIdx = safeHlSizeIdx,
+                    activeTapeColorArgb = selectedTapeEntry?.second?.colorArgb ?: activeTapeColorArgb,
+                    activeTapeOpacity = selectedTapeEntry?.second?.opacity ?: activeTapeOpacity,
+                    isTapeSelected = selectedTapeEntry != null,
+                    canUndo = annotationState.canUndo,
+                    canRedo = annotationState.canRedo,
+                    hasStrokesOnCurrentPage = annotationState.hasStrokes(currentPageIndex),
+                    hasAnyAnnotations = annotationState.hasAnyAnnotations(),
+                    hasAnyTapes = hasAnyTapes,
+                    allTapesRevealed = allTapesRevealed,
+                    currentPageIndex = currentPageIndex,
+                    pageCount = controller.pageCount,
+                    onSelectTool = { activeToolName = it.name },
+                    onSelectPenStyle = { onUpdateDrawingConfig(drawingConfig.copy(penStyle = it)) },
+                    onToggleShapeSnap = { onUpdateDrawingConfig(drawingConfig.copy(shapeSnapEnabled = !drawingConfig.shapeSnapEnabled)) },
+                    onSelectEraserMode = { onUpdateDrawingConfig(drawingConfig.copy(eraserMode = it)) },
+                    onChangeEraserRadius = { onUpdateDrawingConfig(drawingConfig.copy(eraserRadiusNorm = it)) },
+                    onOpenLayerOrder = { showLayerDialog = true },
+                    onToggleStylusOnly = { stylusOnly = !stylusOnly },
+                    onSelectPenColorSlot = { penColorIdx = it },
+                    onEditPenColorSlot = { editingColorSlot = false to it },
+                    onSelectHighlighterColorSlot = { highlighterColorIdx = it },
+                    onEditHighlighterColorSlot = { editingColorSlot = true to it },
+                    onSelectPenSizeSlot = { penSizeIdx = it },
+                    onEditPenSizeSlot = { editingSizeSlot = false to it },
+                    onSelectHighlighterSizeSlot = { highlighterSizeIdx = it },
+                    onEditHighlighterSizeSlot = { editingSizeSlot = true to it },
+                    onSelectTapeColor = { color ->
+                        activeTapeColorArgb = color
+                        if (selectedTapeEntry != null) {
+                            val (pIdx, tape) = selectedTapeEntry
+                            annotationState.updateStudyTape(pIdx, tape.copy(colorArgb = color))
+                        }
+                    },
+                    onChangeTapeOpacity = { op ->
+                        val clamped = op.coerceIn(0.35f, 1f)
+                        if (selectedTapeEntry != null) {
+                            val (pIdx, tape) = selectedTapeEntry
+                            annotationState.updateStudyTapeOpacity(pIdx, tape.id, clamped)
+                        } else {
+                            activeTapeOpacity = clamped
+                            annotationState.updateAllStudyTapesOpacity(clamped)
+                        }
+                    },
+                    onToggleAllTapes = {
+                        revealedTapeIds = if (allTapesRevealed) emptySet() else allTapeIds
+                    },
+                    onAddTextCenter = {
+                        val anchor = pageLocator.resolveCenterAnchor(scale, offsetX, offsetY, currentPageIndex, controller.defaultAspectRatio)
+                        val defaultW = (0.42f / anchor.scaleAtCapture).coerceIn(0.14f, 0.44f)
+                        val spawnX = (anchor.xNorm - defaultW * 0.5f).coerceIn(0.02f, (1f - defaultW).coerceAtLeast(0.02f))
+                        val spawnY = (anchor.yNorm - (0.04f / anchor.scaleAtCapture)).coerceIn(0.02f, 0.92f)
+                        textEditorRequest = TextEditorRequest(
+                            pageIndex = anchor.pageIndex,
+                            existing = null,
+                            xNorm = spawnX,
+                            yNorm = spawnY,
+                            spawnScale = anchor.scaleAtCapture
+                        )
+                    },
+                    onPickImageForPage = {
+                        pendingImageAnchor = pageLocator.resolveCenterAnchor(
+                            scale, offsetX, offsetY, currentPageIndex, controller.defaultAspectRatio
+                        )
+                        overlayImagePicker.launch("image/*")
+                    },
+                    onAddTapeCenter = {
+                        val anchor = pageLocator.resolveCenterAnchor(scale, offsetX, offsetY, currentPageIndex, controller.defaultAspectRatio)
+                        val wNorm = (0.34f / anchor.scaleAtCapture).coerceIn(0.08f, 0.38f)
+                        val hNorm = (0.062f / anchor.scaleAtCapture).coerceIn(0.024f, 0.075f)
+                        val tape = StudyTapeItem(
+                            id = nextUniqueId(),
+                            xNorm = (anchor.xNorm - wNorm * 0.5f).coerceIn(0.01f, (1f - wNorm).coerceAtLeast(0.01f)),
+                            yNorm = (anchor.yNorm - hNorm * 0.5f).coerceIn(0.01f, (1f - hNorm).coerceAtLeast(0.01f)),
+                            widthNorm = wNorm,
+                            heightNorm = hNorm,
+                            colorArgb = activeTapeColorArgb,
+                            opacity = activeTapeOpacity
+                        )
+                        annotationState.addStudyTape(anchor.pageIndex, tape)
+                        selectedOverlayId = tape.id
+                    },
+                    onRequestExportPdf = { showExportDialog = true },
+                    onUndo = { annotationState.undo() },
+                    onRedo = { annotationState.redo() },
+                    onRequestClearPage = { showClearPageDialog = true },
+                    onPrevPage = { if (currentPageIndex > 0) { resetZoom(); jumpRequests.tryEmit(currentPageIndex - 1) } },
+                    onNextPage = { if (currentPageIndex < controller.pageCount - 1) { resetZoom(); jumpRequests.tryEmit(currentPageIndex + 1) } },
+                    onExitDrawing = { activeToolName = DrawingTool.NONE.name }
+                )
+            }
+        }
+
+        // Alt hızlı sayfa gezinti çubuğu
+        AnimatedVisibility(
+            visible = showControls && activeTool == DrawingTool.NONE && !showPageGrid && controller != null && controller.pageCount > 1,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            if (controller != null && controller.pageCount > 1) {
+                PageScrubberBar(
+                    currentPageIndex = currentPageIndex,
+                    pageCount = controller.pageCount,
+                    onJumpToPage = { target -> resetZoom(); jumpRequests.tryEmit(target) },
+                    onOpenGoToPageDialog = { showGoToPageDialog = true }
+                )
+            }
+        }
+
+        // Sağ alt sayfa göstergesi
+        if (controller != null && controller.pageCount > 0 && !showControls && !showPageGrid &&
+            activeTool == DrawingTool.NONE && viewerSettings.showCornerPageBadge
+        ) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.62f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp).clip(RoundedCornerShape(16.dp)).clickable { showGoToPageDialog = true }
+            ) {
+                Text("${currentPageIndex + 1} / ${controller.pageCount}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+            }
+        }
+
+        // Çoklu sayfa görünümü
+        AnimatedVisibility(
+            visible = showPageGrid && controller != null && controller.pageCount > 0,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (controller != null && controller.pageCount > 0) {
+                PageGridOverlay(
+                    controller = controller,
+                    annotationState = annotationState,
+                    currentPageIndex = currentPageIndex,
+                    darkMode = darkMode,
+                    onSelectPage = { target -> showPageGrid = false; resetZoom(); jumpRequests.tryEmit(target) },
+                    onClose = { showPageGrid = false }
+                )
+            }
+        }
+
+        if (showGoToPageDialog && controller != null && controller.pageCount > 0) {
+            GoToPageDialog(currentPageIndex + 1, controller.pageCount, { showGoToPageDialog = false }) { targetIndex ->
+                showGoToPageDialog = false; resetZoom(); jumpRequests.tryEmit(targetIndex)
+            }
+        }
+
+        val textReq = textEditorRequest
+        if (textReq != null) {
+            TextNoteEditorDialog(
+                initialNote = textReq.existing,
+                spawnXNorm = textReq.xNorm,
+                spawnYNorm = textReq.yNorm,
+                onDismiss = { textEditorRequest = null },
+                onSave = { savedNote ->
+                    val adjusted = if (textReq.existing == null && textReq.spawnScale > 1.15f) {
+                        savedNote.copy(
+                            widthNorm = (savedNote.widthNorm / textReq.spawnScale).coerceIn(0.14f, 0.44f),
+                            fontSizeNorm = (savedNote.fontSizeNorm / textReq.spawnScale.coerceAtMost(2.4f)).coerceIn(0.012f, 0.065f)
+                        )
+                    } else savedNote
+                    if (textReq.existing == null) annotationState.addTextNote(textReq.pageIndex, adjusted)
+                    else annotationState.updateTextNote(textReq.pageIndex, adjusted)
+                    selectedOverlayId = adjusted.id
+                    textEditorRequest = null
+                },
+                onDelete = if (textReq.existing != null) { id ->
+                    annotationState.removeTextNote(textReq.pageIndex, id)
+                    selectedOverlayId = null
+                    textEditorRequest = null
+                } else null
+            )
+        }
+
+        val cropReq = cropEditRequest
+        if (cropReq != null && controller != null) {
+            val (pIdx, imgItem) = cropReq
+            val pAspect = pageLocator.pageAspects[pIdx] ?: controller.defaultAspectRatio
+            ImageCropAndAdjustDialog(
+                item = imgItem,
+                pageAspectRatio = pAspect,
+                onDismiss = { cropEditRequest = null },
+                onSave = { updated ->
+                    annotationState.updateImageNote(pIdx, updated)
+                    cropEditRequest = null
+                }
+            )
+        }
+
+        if (showLayerDialog) {
+            LayerOrderDialog(
+                layerOrder = drawingConfig.layerOrder,
+                onUpdateOrder = { onUpdateDrawingConfig(drawingConfig.copy(layerOrder = it)) },
+                onDismiss = { showLayerDialog = false }
+            )
+        }
+
+        if (showExportDialog) {
+            ExportAnnotatedPdfDialog(
+                sourceUri = pdfUri,
+                sourceTitle = title,
+                annotations = annotationState.snapshot(),
+                layerOrder = drawingConfig.layerOrder,
+                onDismiss = { showExportDialog = false },
+                onOpenExportedPdf = { uri, newTitle -> showExportDialog = false; onOpenExportedPdf(uri, newTitle) }
+            )
+        }
+
+        val colorEdit = editingColorSlot
+        if (colorEdit != null) {
+            val (isHl, slotIdx) = colorEdit
+            val curColors = if (isHl) drawingConfig.highlighterColors else drawingConfig.penColors
+            val defColors = if (isHl) DefaultDrawingPresets.highlighterColors else DefaultDrawingPresets.penColors
+            val safeIdx = slotIdx.coerceIn(0, curColors.lastIndex)
+            ColorWheelDialog(safeIdx, curColors[safeIdx], defColors[safeIdx], isHl, { editingColorSlot = null }) { newArgb ->
+                val updated = curColors.toMutableList().apply { this[safeIdx] = newArgb }
+                if (isHl) { onUpdateDrawingConfig(drawingConfig.copy(highlighterColors = updated)); highlighterColorIdx = safeIdx }
+                else { onUpdateDrawingConfig(drawingConfig.copy(penColors = updated)); penColorIdx = safeIdx }
+                editingColorSlot = null
+            }
+        }
+
+        val sizeEdit = editingSizeSlot
+        if (sizeEdit != null) {
+            val (isHl, slotIdx) = sizeEdit
+            val curWidths = if (isHl) drawingConfig.highlighterWidths else drawingConfig.penWidths
+            val defWidths = if (isHl) DefaultDrawingPresets.highlighterWidths else DefaultDrawingPresets.penWidths
+            val safeIdx = slotIdx.coerceIn(0, curWidths.lastIndex)
+            StrokeSizeDialog(safeIdx, curWidths[safeIdx], defWidths[safeIdx], if (isHl) highlighterColorArgb else penColorArgb, isHl, { editingSizeSlot = null }) { newWidth ->
+                val updated = curWidths.toMutableList().apply { this[safeIdx] = newWidth }
+                if (isHl) { onUpdateDrawingConfig(drawingConfig.copy(highlighterWidths = updated)); highlighterSizeIdx = safeIdx }
+                else { onUpdateDrawingConfig(drawingConfig.copy(penWidths = updated)); penSizeIdx = safeIdx }
+                editingSizeSlot = null
+            }
+        }
+
+        if (showClearPageDialog) {
+            AlertDialog(
+                onDismissRequest = { showClearPageDialog = false },
+                title = { Text("Sayfadaki Notları Temizle") },
+                text = { Text("${currentPageIndex + 1}. sayfadaki tüm çizim, metin, görsel ve bantları temizlemek istiyor musun? (Geri Al ile kurtarabilirsin)") },
+                confirmButton = {
+                    Button(
+                        onClick = { annotationState.clearPage(currentPageIndex); showClearPageDialog = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
+                    ) { Text("Temizle", color = Color.White) }
+                },
+                dismissButton = { TextButton(onClick = { showClearPageDialog = false }) { Text("İptal") } }
+            )
+        }
+
+        if (showSettingsSheet) {
+            ViewerSettingsSheet(viewerSettings, onUpdateSettings) { showSettingsSheet = false }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PageGridOverlay(
+    controller: PdfController,
+    annotationState: PdfAnnotationState,
+    currentPageIndex: Int,
+    darkMode: DarkMode,
+    onSelectPage: (Int) -> Unit,
+    onClose: () -> Unit
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color(0xFF121216))) {
+        val defaultCols = if (maxWidth >= 700.dp) 4 else 3
+        var columnCount by rememberSaveable { mutableIntStateOf(defaultCols) }
+        val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = currentPageIndex.coerceIn(0, controller.pageCount - 1))
+
+        val thumbColorFilter = remember(darkMode) {
+            if (darkMode != DarkMode.LIGHT) {
+                ColorFilter.colorMatrix(
+                    ColorMatrix(
+                        floatArrayOf(
+                            0.517f, -1.287f, -0.130f, 0f, 245f,
+                            -0.383f, -0.387f, -0.130f, 0f, 245f,
+                            -0.383f, -1.287f, 0.770f, 0f, 245f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
+            } else null
+        }
+
+        Scaffold(
+            containerColor = Color(0xFF121216),
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF1A1B20), titleContentColor = Color.White),
+                    navigationIcon = { TextButton(onClick = onClose) { Text("←", color = Color.White, fontSize = 20.sp) } },
+                    title = {
+                        Column {
+                            Text("Çoklu Sayfa Görünümü", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                            Text("${controller.pageCount} sayfa • Şu an ${currentPageIndex + 1}. sayfadasın", fontSize = 11.sp, color = Color(0xFF9E9EA8))
+                        }
+                    },
+                    actions = {
+                        listOf(2, 3, 4, 5).forEach { cols ->
+                            val selected = columnCount == cols
+                            Surface(
+                                color = if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.08f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.padding(horizontal = 3.dp).clip(RoundedCornerShape(8.dp)).clickable { columnCount = cols }
+                            ) {
+                                Text("$cols", color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                )
+            }
+        ) { innerPadding ->
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Fixed(columnCount),
+                contentPadding = PaddingValues(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize().padding(innerPadding)
+            ) {
+                items(controller.pageCount) { pageIndex ->
+                    PageGridThumbnailCell(controller, pageIndex, pageIndex == currentPageIndex, annotationState.hasStrokes(pageIndex), thumbColorFilter) {
+                        onSelectPage(pageIndex)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PageGridThumbnailCell(
+    controller: PdfController,
+    pageIndex: Int,
+    isCurrent: Boolean,
+    hasNotes: Boolean,
+    colorFilter: ColorFilter?,
+    onClick: () -> Unit
+) {
+    var thumb by remember(controller, pageIndex) { mutableStateOf(controller.getCachedThumb(pageIndex)) }
+    LaunchedEffect(controller, pageIndex) { if (thumb == null) thumb = controller.renderThumbnail(pageIndex, 340) }
+    val aspectRatio = remember(thumb, controller) {
+        val b = thumb
+        if (b != null && b.height > 0) (b.width.toFloat() / b.height).coerceIn(0.55f, 1.9f) else controller.defaultAspectRatio.coerceIn(0.55f, 1.9f)
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1D1F26)),
+        border = if (isCurrent) BorderStroke(2.5.dp, MaterialTheme.colorScheme.primary) else BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
+    ) {
+        Column(modifier = Modifier.padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(
+                modifier = Modifier.fillMaxWidth().aspectRatio(aspectRatio).clip(RoundedCornerShape(8.dp))
+                    .background(if (colorFilter != null) Color(0xFF161618) else Color.White),
+                contentAlignment = Alignment.Center
+            ) {
+                val bmp = thumb
+                if (bmp != null) Image(bitmap = bmp.asImageBitmap(), contentDescription = "Sayfa ${pageIndex + 1}", contentScale = ContentScale.Fit, colorFilter = colorFilter, modifier = Modifier.fillMaxSize())
+                else CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                if (hasNotes) {
+                    Box(modifier = Modifier.align(Alignment.TopEnd).padding(5.dp).size(9.dp).clip(CircleShape).background(Color(0xFFFFB300)))
+                }
+            }
+            Spacer(modifier = Modifier.height(5.dp))
+            Text("${pageIndex + 1}", color = if (isCurrent) MaterialTheme.colorScheme.primary else Color(0xFFD0D0DA), fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium, fontSize = 12.sp)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ViewerSettingsSheet(settings: ViewerSettings, onUpdate: (ViewerSettings) -> Unit, onDismiss: () -> Unit) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = Color(0xFF1B1C21), contentColor = Color.White) {
+        Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column {
+                    Text("Görüntüleme Ayarları", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Kaydırma, yakınlaştırma ve ekran tercihleri", fontSize = 12.sp, color = Color(0xFF9E9EA8))
+                }
+                TextButton(onClick = onDismiss) { Text("Kapat") }
+            }
+            Spacer(modifier = Modifier.height(18.dp))
+
+            SettingsSectionTitle("Tek Sayfa Geçiş Yönü", "Tek Sayfa modunda slayt değiştirme ekseni")
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SwipeDirection.entries.forEach { dir ->
+                    FilterChip(selected = settings.swipeDirection == dir, onClick = { onUpdate(settings.copy(swipeDirection = dir)) }, label = { Text(dir.label, fontSize = 13.sp, maxLines = 1) }, modifier = Modifier.weight(1f))
+                }
+            }
+            SettingsDivider()
+
+            SettingsSectionTitle("Sayfalar Arası Boşluk", "Sürekli kaydırma modundaki sayfa aralığı")
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PageGap.entries.forEach { gap ->
+                    FilterChip(selected = settings.pageGap == gap, onClick = { onUpdate(settings.copy(pageGap = gap)) }, label = { Text(gap.label, fontSize = 13.sp) }, modifier = Modifier.weight(1f))
+                }
+            }
+            SettingsDivider()
+
+            SettingsSectionTitle("Maksimum Yakınlaştırma", "Detaylı anatomi ve histoloji incelemesi için üst sınır")
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(4f, 6f, 10f).forEach { z ->
+                    FilterChip(selected = abs(settings.maxZoom - z) < 0.1f, onClick = { onUpdate(settings.copy(maxZoom = z)) }, label = { Text("${z.toInt()}x", fontSize = 13.sp) }, modifier = Modifier.weight(1f))
+                }
+            }
+            SettingsDivider()
+
+            SettingsSwitchRow("Çift Dokunuşla Yakınlaştırma", "İstediğin bölgeye çift dokunarak hızlı yakınlaştır / sıfırla", settings.doubleTapZoom) { onUpdate(settings.copy(doubleTapZoom = it)) }
+            SettingsSwitchRow("Ekranı Açık Tut", "Ders çalışırken tablet ekranı otomatik kapanmasın", settings.keepScreenOn) { onUpdate(settings.copy(keepScreenOn = it)) }
+            SettingsSwitchRow("Tam Ekran (Sistem Çubuklarını Gizle)", "Menü kapalıyken alt ve üst sistem çubuklarını otomatik gizle", settings.immersiveMode) { onUpdate(settings.copy(immersiveMode = it)) }
+            SettingsSwitchRow("Köşe Sayfa Göstergesi", "Menü gizliyken sağ altta tıklanabilir sayfa numarasını göster", settings.showCornerPageBadge) { onUpdate(settings.copy(showCornerPageBadge = it)) }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSectionTitle(title: String, subtitle: String) {
+    Column {
+        Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+        Text(subtitle, fontSize = 12.sp, color = Color(0xFF9E9EA8))
+    }
+}
+
+@Composable
+private fun SettingsDivider() {
+    Box(modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp).height(1.dp).background(Color.White.copy(alpha = 0.08f)))
+}
+
+@Composable
+private fun SettingsSwitchRow(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth().clickable { onCheckedChange(!checked) }.padding(vertical = 10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = Color.White)
+            Text(subtitle, fontSize = 12.sp, color = Color(0xFF9E9EA8))
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun GoToPageDialog(currentPage: Int, pageCount: Int, onDismiss: () -> Unit, onConfirm: (Int) -> Unit) {
+    var pageInput by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+
+    fun submit() {
+        val parsed = pageInput.trim().toIntOrNull()
+        if (parsed == null || parsed !in 1..pageCount) errorText = "1 ile $pageCount arasında bir sayı gir"
+        else onConfirm(parsed - 1)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Sayfaya Git") },
+        text = {
+            OutlinedTextField(
+                value = pageInput,
+                onValueChange = { raw -> pageInput = raw.filter { it.isDigit() }; errorText = null },
+                singleLine = true,
+                placeholder = { Text("Sayfa no (1 - $pageCount, şu an $currentPage)") },
+                isError = errorText != null,
+                supportingText = { if (errorText != null) Text(errorText!!) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { submit() }),
+                modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
+            )
+        },
+        confirmButton = { Button(onClick = { submit() }) { Text("Git") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("İptal") } }
+    )
+}
+
+@Composable
+private fun PageScrubberBar(currentPageIndex: Int, pageCount: Int, onJumpToPage: (Int) -> Unit, onOpenGoToPageDialog: () -> Unit) {
+    var isDragging by remember { mutableStateOf(false) }
+    var sliderPos by remember { mutableFloatStateOf(currentPageIndex.toFloat()) }
+    LaunchedEffect(currentPageIndex, isDragging) { if (!isDragging) sliderPos = currentPageIndex.toFloat() }
+    val displayedPage = sliderPos.roundToInt().coerceIn(0, pageCount - 1)
+
+    Surface(color = Color(0xEB1C1C1E), modifier = Modifier.fillMaxWidth()) {
+        Row(modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { if (currentPageIndex > 0) onJumpToPage(currentPageIndex - 1) }, enabled = currentPageIndex > 0) { Text("‹", fontSize = 22.sp) }
+            Slider(
+                value = sliderPos.coerceIn(0f, (pageCount - 1).toFloat()),
+                onValueChange = { isDragging = true; sliderPos = it },
+                onValueChangeFinished = { isDragging = false; onJumpToPage(sliderPos.roundToInt().coerceIn(0, pageCount - 1)) },
+                valueRange = 0f..(pageCount - 1).toFloat(),
+                modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+            )
+            Surface(
+                color = Color.White.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.padding(horizontal = 4.dp).clip(RoundedCornerShape(10.dp)).clickable(onClick = onOpenGoToPageDialog)
+            ) {
+                Text("${displayedPage + 1}/$pageCount", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+            }
+            TextButton(onClick = { if (currentPageIndex < pageCount - 1) onJumpToPage(currentPageIndex + 1) }, enabled = currentPageIndex < pageCount - 1) { Text("›", fontSize = 22.sp) }
+        }
+    }
+}
+
+@Composable
+private fun ContinuousPdfViewer(
+    controller: PdfController,
+    annotationState: PdfAnnotationState,
+    stylusTracker: StylusTracker,
+    pageLocator: ViewportPageLocator,
+    activeTool: DrawingTool,
+    drawingConfig: DrawingConfig,
+    stylusOnly: Boolean,
+    penColorArgb: Int,
+    highlighterColorArgb: Int,
+    penWidthNorm: Float,
+    highlighterWidthNorm: Float,
+    selectedOverlayId: Long?,
+    revealedTapeIds: Set<Long>,
+    overlayCallbacks: OverlayCallbacks,
+    initialPageIndex: Int,
+    renderWidthPx: Int,
+    containerWidthDp: Dp,
+    containerHeightDp: Dp,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    fitMode: FitMode,
+    darkMode: DarkMode,
+    pageGapDp: Dp,
+    doubleTapZoom: Boolean,
+    maxZoom: Float,
+    scale: Float,
+    offsetX: Float,
+    offsetY: Float,
+    onTransformUpdate: (scale: Float, offsetX: Float, offsetY: Float) -> Unit,
+    onToggleControls: () -> Unit,
+    jumpRequests: SharedFlow<Int>,
+    onPageChanged: (Int) -> Unit
+) {
+    val safeStart = initialPageIndex.coerceIn(0, controller.pageCount - 1)
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = safeStart)
+    val coroutineScope = rememberCoroutineScope()
+    var viewerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    val currentScale by rememberUpdatedState(scale)
+    val currentOffsetX by rememberUpdatedState(offsetX)
+    val currentOffsetY by rememberUpdatedState(offsetY)
+    val currentDoubleTapZoom by rememberUpdatedState(doubleTapZoom)
+    val currentMaxZoom by rememberUpdatedState(maxZoom)
+    val currentOnToggleControls by rememberUpdatedState(onToggleControls)
+    val currentActiveTool by rememberUpdatedState(activeTool)
+    val currentStylusOnly by rememberUpdatedState(stylusOnly)
+
+    var lastTapTime by remember { mutableLongStateOf(0L) }
+    var lastTapPos by remember { mutableStateOf(Offset.Zero) }
+    var pendingSingleTapJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(jumpRequests) {
+        jumpRequests.collect { target -> listState.scrollToItem(target.coerceIn(0, controller.pageCount - 1)) }
+    }
+
+    val visiblePage by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val items = info.visibleItemsInfo
+            if (items.isEmpty()) listState.firstVisibleItemIndex
+            else {
+                val center = (info.viewportStartOffset + info.viewportEndOffset) / 2
+                items.minByOrNull { abs((it.offset + it.size / 2) - center) }?.index
+                    ?: listState.firstVisibleItemIndex
+            }
+        }
+    }
+    LaunchedEffect(visiblePage) { onPageChanged(visiblePage) }
+
+    val fingerBlockedByInk = activeTool.isInkTool && !stylusOnly
+    val allowFingerScroll = scale <= 1.001f && !fingerBlockedByInk
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { viewerCoords = it }
+            .pointerInput(containerWidthPx, containerHeightPx) {
+                awaitEachGesture {
+                    val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val firstIsStylus = firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser
+
+                    if (firstIsStylus) {
+                        stylusTracker.lastStylusMs = System.currentTimeMillis()
+                        stylusTracker.isStylusDown = true
+                        if (currentActiveTool.isInkTool) {
+                            do {
+                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                val stillDown = event.changes.any { it.pressed && (it.type == PointerType.Stylus || it.type == PointerType.Eraser) }
+                                stylusTracker.isStylusDown = stillDown
+                                if (stillDown) stylusTracker.lastStylusMs = System.currentTimeMillis()
+                                event.changes.forEach { if (it.type == PointerType.Touch) it.consume() }
+                            } while (event.changes.any { it.pressed })
+                            stylusTracker.isStylusDown = false
+                            stylusTracker.lastStylusMs = System.currentTimeMillis()
+                            return@awaitEachGesture
+                        }
+                    }
+
+                    if (currentActiveTool.isInkTool &&
+                        currentStylusOnly &&
+                        firstDown.type == PointerType.Touch &&
+                        (stylusTracker.isStylusDown || (System.currentTimeMillis() - stylusTracker.lastStylusMs) < 450L)
+                    ) {
+                        firstDown.consume()
+                        do {
+                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            event.changes.forEach { if (it.type == PointerType.Touch) it.consume() }
+                        } while (event.changes.any { it.pressed })
+                        return@awaitEachGesture
+                    }
+
+                    val downPos = firstDown.position
+                    val downTime = System.currentTimeMillis()
+                    val wasScrollingOnDown = listState.isScrollInProgress
+                    var movedBeyondSlop = false
+                    var wasMultiTouch = false
+                    var overlayOwnsMultiTouch = false
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    do {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        val touchChanges = event.changes.filter { it.pressed && it.type == PointerType.Touch }
+                        val pressedCount = touchChanges.size
+                        val fingerCountChanged = event.changes.any { it.pressed != it.previousPressed }
+
+                        if (pressedCount >= 2) {
+                            if (!wasMultiTouch) {
+                                val selBounds = OverlayGestureState.selectedItemBoundsInRoot
+                                val vc = viewerCoords
+                                if (selBounds != null && vc != null &&
+                                    touchChanges.any { selBounds.inflate(36f).contains(vc.localToRoot(it.position)) }
+                                ) {
+                                    overlayOwnsMultiTouch = true
+                                }
+                            }
+                            wasMultiTouch = true
+                            movedBeyondSlop = true
+                            pendingSingleTapJob?.cancel()
+                            if (overlayOwnsMultiTouch) continue
+
+                            if (!fingerCountChanged) {
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val oldCentroid = event.calculateCentroid(useCurrent = false)
+                                if (oldCentroid != Offset.Unspecified) {
+                                    val oldScale = currentScale
+                                    val newScale = (oldScale * zoomChange).coerceIn(1f, currentMaxZoom)
+                                    val ratio = newScale / oldScale
+                                    val rawX = currentOffsetX * ratio + oldCentroid.x * (1f - ratio) + panChange.x
+                                    val rawY = currentOffsetY * ratio + oldCentroid.y * (1f - ratio) + panChange.y
+                                    if (newScale > 1.001f) {
+                                        onTransformUpdate(
+                                            newScale,
+                                            rawX.coerceIn(-containerWidthPx * (newScale - 1f), 0f),
+                                            rawY.coerceIn(-containerHeightPx * (newScale - 1f), 0f)
+                                        )
+                                    } else onTransformUpdate(1f, 0f, 0f)
+                                }
+                            }
+                            event.changes.forEach { it.consume() }
+                        } else if (pressedCount == 1) {
+                            val change = touchChanges[0]
+                            if (!movedBeyondSlop && (change.position - downPos).getDistance() > touchSlop) {
+                                movedBeyondSlop = true
+                                pendingSingleTapJob?.cancel()
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+
+                    if (currentActiveTool == DrawingTool.NONE) {
+                        val now = System.currentTimeMillis()
+                        if (!wasScrollingOnDown && !wasMultiTouch && !movedBeyondSlop && (now - downTime) < 300L) {
+                            if (!currentDoubleTapZoom) {
+                                coroutineScope.launch { delay(25L); currentOnToggleControls() }
+                            } else if (now - lastTapTime < 280L && (downPos - lastTapPos).getDistance() < 120f) {
+                                pendingSingleTapJob?.cancel(); lastTapTime = 0L
+                                if (currentScale > 1.05f) onTransformUpdate(1f, 0f, 0f)
+                                else {
+                                    val targetScale = 2.3f.coerceAtMost(currentMaxZoom)
+                                    onTransformUpdate(
+                                        targetScale,
+                                        (downPos.x * (1f - targetScale)).coerceIn(-containerWidthPx * (targetScale - 1f), 0f),
+                                        (downPos.y * (1f - targetScale)).coerceIn(-containerHeightPx * (targetScale - 1f), 0f)
+                                    )
+                                }
+                            } else {
+                                lastTapTime = now; lastTapPos = downPos
+                                pendingSingleTapJob?.cancel()
+                                pendingSingleTapJob = coroutineScope.launch { delay(230L); currentOnToggleControls() }
+                            }
+                        }
+                    }
+                }
+            }
+            .pointerInput(containerWidthPx, containerHeightPx) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Final)
+                    if (down.type != PointerType.Touch) return@awaitEachGesture
+                    if (currentActiveTool.isInkTool && !currentStylusOnly) return@awaitEachGesture
+
+                    var moved = false
+                    val downPos = down.position
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    do {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Final)
+                        val touches = event.changes.filter { it.pressed && it.type == PointerType.Touch }
+                        if (touches.size != 1) break
+                        val ch = touches[0]
+                        if (ch.isConsumed) break
+                        if (!moved && (ch.position - downPos).getDistance() > touchSlop) moved = true
+
+                        if (currentScale > 1.001f) {
+                            val panChange = ch.position - ch.previousPosition
+                            if (panChange != Offset.Zero) {
+                                val minX = -containerWidthPx * (currentScale - 1f)
+                                val minY = -containerHeightPx * (currentScale - 1f)
+                                val clampedX = (currentOffsetX + panChange.x).coerceIn(minX, 0f)
+                                val targetY = currentOffsetY + panChange.y
+                                val clampedY = targetY.coerceIn(minY, 0f)
+                                val overflowY = targetY - clampedY
+                                onTransformUpdate(currentScale, clampedX, clampedY)
+                                if (overflowY != 0f) listState.dispatchRawDelta(-overflowY / currentScale)
+                                ch.consume()
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+
+                    if (!moved && currentActiveTool.toOverlayEditMode() != OverlayEditMode.READ_ONLY) {
+                        overlayCallbacks.onSelectItem(null)
+                    }
+                }
+            }
+    ) {
+        LazyColumn(
+            state = listState,
+            userScrollEnabled = allowFingerScroll,
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY
+                    transformOrigin = TransformOrigin(0f, 0f)
+                }
+                .onGloballyPositioned { pageLocator.contentCoords = it }
+        ) {
+            items(controller.pageCount) { pageIndex ->
+                PdfPageItem(
+                    controller = controller,
+                    annotationState = annotationState,
+                    pageLocator = pageLocator,
+                    pageIndex = pageIndex,
+                    crossPageAxis = CrossPageAxis.VERTICAL,
+                    activeTool = activeTool,
+                    drawingConfig = drawingConfig,
+                    stylusOnly = stylusOnly,
+                    penColorArgb = penColorArgb,
+                    highlighterColorArgb = highlighterColorArgb,
+                    penWidthNorm = penWidthNorm,
+                    highlighterWidthNorm = highlighterWidthNorm,
+                    selectedOverlayId = selectedOverlayId,
+                    revealedTapeIds = revealedTapeIds,
+                    overlayCallbacks = overlayCallbacks,
+                    renderWidthPx = renderWidthPx,
+                    containerWidthDp = containerWidthDp,
+                    containerHeightDp = containerHeightDp,
+                    fitMode = fitMode,
+                    darkMode = darkMode,
+                    fillFullScreenBox = false,
+                    verticalPaddingDp = pageGapDp / 2
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SinglePagePdfViewer(
+    controller: PdfController,
+    annotationState: PdfAnnotationState,
+    stylusTracker: StylusTracker,
+    pageLocator: ViewportPageLocator,
+    activeTool: DrawingTool,
+    drawingConfig: DrawingConfig,
+    stylusOnly: Boolean,
+    penColorArgb: Int,
+    highlighterColorArgb: Int,
+    penWidthNorm: Float,
+    highlighterWidthNorm: Float,
+    selectedOverlayId: Long?,
+    revealedTapeIds: Set<Long>,
+    overlayCallbacks: OverlayCallbacks,
+    initialPageIndex: Int,
+    renderWidthPx: Int,
+    containerWidthDp: Dp,
+    containerHeightDp: Dp,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    darkMode: DarkMode,
+    backgroundColor: Color,
+    swipeDirection: SwipeDirection,
+    doubleTapZoom: Boolean,
+    maxZoom: Float,
+    scale: Float,
+    offsetX: Float,
+    offsetY: Float,
+    onTransformUpdate: (scale: Float, offsetX: Float, offsetY: Float) -> Unit,
+    onToggleControls: () -> Unit,
+    jumpRequests: SharedFlow<Int>,
+    onPageChanged: (Int) -> Unit
+) {
+    val safeStart = initialPageIndex.coerceIn(0, controller.pageCount - 1)
+    val pagerState = rememberPagerState(initialPage = safeStart, pageCount = { controller.pageCount })
+    val coroutineScope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val pageStridePx = containerHeightPx + with(density) { 12.dp.toPx() }
+    var viewerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    val currentScale by rememberUpdatedState(scale)
+    val currentOffsetX by rememberUpdatedState(offsetX)
+    val currentOffsetY by rememberUpdatedState(offsetY)
+    val currentDoubleTapZoom by rememberUpdatedState(doubleTapZoom)
+    val currentMaxZoom by rememberUpdatedState(maxZoom)
+    val currentOnToggleControls by rememberUpdatedState(onToggleControls)
+    val currentActiveTool by rememberUpdatedState(activeTool)
+    val currentStylusOnly by rememberUpdatedState(stylusOnly)
+
+    var isVerticalDragging by remember { mutableStateOf(false) }
+    var isVerticalAnimating by remember { mutableStateOf(false) }
+    var verticalDragPx by remember { mutableFloatStateOf(0f) }
+    var verticalBasePage by remember { mutableIntStateOf(safeStart) }
+    var verticalHandoffPage by remember { mutableStateOf<Int?>(null) }
+    val verticalAnim = remember { Animatable(0f) }
+
+    val activeVerticalOffset = when {
+        isVerticalDragging -> verticalDragPx
+        isVerticalAnimating -> verticalAnim.value
+        else -> 0f
+    }
+
+    var lastTapTime by remember { mutableLongStateOf(0L) }
+    var lastTapPos by remember { mutableStateOf(Offset.Zero) }
+    var pendingSingleTapJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(jumpRequests) {
+        jumpRequests.collect { target ->
+            isVerticalDragging = false; isVerticalAnimating = false
+            verticalDragPx = 0f; verticalHandoffPage = null; verticalAnim.snapTo(0f)
+            pagerState.scrollToPage(target.coerceIn(0, controller.pageCount - 1))
+        }
+    }
+
+    LaunchedEffect(pagerState.currentPage) {
+        onPageChanged(pagerState.currentPage)
+        onTransformUpdate(1f, 0f, 0f)
+    }
+
+    val preserveImagesDark = darkMode == DarkMode.ANATOMY_PRESERVE
+    LaunchedEffect(pagerState.currentPage, renderWidthPx, preserveImagesDark) {
+        val cur = pagerState.currentPage
+        if (cur + 1 < controller.pageCount) controller.renderPage(cur + 1, renderWidthPx, preserveImagesDark)
+        if (cur - 1 >= 0) controller.renderPage(cur - 1, renderWidthPx, preserveImagesDark)
+        if (cur + 2 < controller.pageCount) controller.renderPage(cur + 2, renderWidthPx, preserveImagesDark)
+    }
+
+    val fingerBlockedByInk = activeTool.isInkTool && !stylusOnly
+    val allowFingerPager = scale <= 1.001f && !fingerBlockedByInk
+    val pageAxis = if (swipeDirection == SwipeDirection.VERTICAL) CrossPageAxis.VERTICAL else CrossPageAxis.HORIZONTAL
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { viewerCoords = it }
+            .pointerInput(containerWidthPx, containerHeightPx, swipeDirection) {
+                awaitEachGesture {
+                    val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val firstIsStylus = firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser
+
+                    if (firstIsStylus) {
+                        stylusTracker.lastStylusMs = System.currentTimeMillis()
+                        stylusTracker.isStylusDown = true
+                        if (currentActiveTool.isInkTool) {
+                            do {
+                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                val stillDown = event.changes.any { it.pressed && (it.type == PointerType.Stylus || it.type == PointerType.Eraser) }
+                                stylusTracker.isStylusDown = stillDown
+                                if (stillDown) stylusTracker.lastStylusMs = System.currentTimeMillis()
+                                event.changes.forEach { if (it.type == PointerType.Touch) it.consume() }
+                            } while (event.changes.any { it.pressed })
+                            stylusTracker.isStylusDown = false
+                            stylusTracker.lastStylusMs = System.currentTimeMillis()
+                            return@awaitEachGesture
+                        }
+                    }
+
+                    if (currentActiveTool.isInkTool &&
+                        currentStylusOnly &&
+                        firstDown.type == PointerType.Touch &&
+                        (stylusTracker.isStylusDown || (System.currentTimeMillis() - stylusTracker.lastStylusMs) < 450L)
+                    ) {
+                        firstDown.consume()
+                        do {
+                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            event.changes.forEach { if (it.type == PointerType.Touch) it.consume() }
+                        } while (event.changes.any { it.pressed })
+                        return@awaitEachGesture
+                    }
+
+                    if (isVerticalAnimating || verticalHandoffPage != null) {
+                        do {
+                            val e = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            e.changes.forEach { it.consume() }
+                        } while (e.changes.any { it.pressed })
+                        return@awaitEachGesture
+                    }
+
+                    val downPos = firstDown.position
+                    val downTime = System.currentTimeMillis()
+                    val wasScrollingOnDown = pagerState.isScrollInProgress
+                    var movedBeyondSlop = false
+                    var wasMultiTouch = false
+                    var overlayOwnsMultiTouch = false
+                    var isVerticalSwipe = false
+                    var lockedHorizontal = false
+                    var verticalAccum = 0f
+                    var velocityY = 0f
+                    var lastMoveTime = downTime
+                    val touchSlop = viewConfiguration.touchSlop
+                    val allowInitialVerticalSwipe = currentActiveTool == DrawingTool.NONE ||
+                            (currentActiveTool.isInkTool && currentStylusOnly)
+
+                    do {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        val touchChanges = event.changes.filter { it.pressed && it.type == PointerType.Touch }
+                        val pressedCount = touchChanges.size
+                        val fingerCountChanged = event.changes.any { it.pressed != it.previousPressed }
+
+                        if (pressedCount >= 2) {
+                            if (!wasMultiTouch) {
+                                val selBounds = OverlayGestureState.selectedItemBoundsInRoot
+                                val vc = viewerCoords
+                                if (selBounds != null && vc != null &&
+                                    touchChanges.any { selBounds.inflate(36f).contains(vc.localToRoot(it.position)) }
+                                ) {
+                                    overlayOwnsMultiTouch = true
+                                }
+                            }
+                            wasMultiTouch = true
+                            movedBeyondSlop = true
+                            pendingSingleTapJob?.cancel()
+                            if (isVerticalSwipe) {
+                                isVerticalSwipe = false; isVerticalDragging = false; verticalDragPx = 0f
+                                coroutineScope.launch { verticalAnim.snapTo(0f) }
+                            }
+                            if (overlayOwnsMultiTouch) continue
+
+                            if (!fingerCountChanged) {
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val oldCentroid = event.calculateCentroid(useCurrent = false)
+                                if (oldCentroid != Offset.Unspecified) {
+                                    val oldScale = currentScale
+                                    val newScale = (oldScale * zoomChange).coerceIn(1f, currentMaxZoom)
+                                    val ratio = newScale / oldScale
+                                    val rawX = currentOffsetX * ratio + oldCentroid.x * (1f - ratio) + panChange.x
+                                    val rawY = currentOffsetY * ratio + oldCentroid.y * (1f - ratio) + panChange.y
+                                    if (newScale > 1.001f) {
+                                        onTransformUpdate(
+                                            newScale,
+                                            rawX.coerceIn(-containerWidthPx * (newScale - 1f), 0f),
+                                            rawY.coerceIn(-containerHeightPx * (newScale - 1f), 0f)
+                                        )
+                                    } else onTransformUpdate(1f, 0f, 0f)
+                                }
+                            }
+                            event.changes.forEach { it.consume() }
+                        } else if (pressedCount == 1) {
+                            val change = touchChanges[0]
+                            val deltaFromDown = change.position - downPos
+                            if (!movedBeyondSlop && deltaFromDown.getDistance() > touchSlop) {
+                                movedBeyondSlop = true
+                                pendingSingleTapJob?.cancel()
+                                if (allowInitialVerticalSwipe &&
+                                    swipeDirection == SwipeDirection.BOTH &&
+                                    currentScale <= 1.001f &&
+                                    !wasMultiTouch &&
+                                    !pagerState.isScrollInProgress
+                                ) {
+                                    if (abs(deltaFromDown.y) > abs(deltaFromDown.x) * 1.1f) {
+                                        isVerticalSwipe = true; verticalBasePage = pagerState.currentPage; isVerticalDragging = true
+                                    } else lockedHorizontal = true
+                                }
+                            }
+
+                            if (allowInitialVerticalSwipe && isVerticalSwipe && !lockedHorizontal && currentScale <= 1.001f) {
+                                if (!fingerCountChanged) {
+                                    val nowMove = System.currentTimeMillis()
+                                    val dt = (nowMove - lastMoveTime).coerceAtLeast(1L)
+                                    val dy = change.position.y - change.previousPosition.y
+                                    if (dy != 0f) {
+                                        velocityY = velocityY * 0.35f + (dy * 1000f / dt) * 0.65f
+                                        lastMoveTime = nowMove
+                                    }
+                                    verticalAccum += dy
+                                    val atBoundary = (verticalBasePage == 0 && verticalAccum > 0f) ||
+                                            (verticalBasePage == controller.pageCount - 1 && verticalAccum < 0f)
+                                    verticalDragPx = if (atBoundary) verticalAccum * 0.25f else verticalAccum.coerceIn(-pageStridePx, pageStridePx)
+                                }
+                                change.consume()
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+
+                    if (isVerticalSwipe) {
+                        val distanceThreshold = (containerHeightPx * 0.16f).coerceIn(90f, 220f)
+                        val basePage = verticalBasePage
+                        val startDrag = verticalDragPx
+                        val goNext = basePage < controller.pageCount - 1 && (startDrag < -distanceThreshold || (velocityY < -700f && startDrag < -24f))
+                        val goPrev = basePage > 0 && (startDrag > distanceThreshold || (velocityY > 700f && startDrag > 24f))
+                        val targetPage = when { goNext -> basePage + 1; goPrev -> basePage - 1; else -> basePage }
+                        val targetOffset = when { goNext -> -pageStridePx; goPrev -> pageStridePx; else -> 0f }
+                        val durationMs = (240f * (abs(targetOffset - startDrag) / pageStridePx).coerceIn(0.15f, 1f)).roundToInt().coerceIn(130, 260)
+
+                        coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            verticalAnim.snapTo(startDrag); isVerticalAnimating = true; isVerticalDragging = false; verticalDragPx = 0f
+                            verticalAnim.animateTo(targetOffset, tween(durationMs, easing = FastOutSlowInEasing))
+                            if (targetPage != basePage) {
+                                verticalHandoffPage = targetPage; verticalAnim.snapTo(0f); isVerticalAnimating = false
+                                pagerState.scrollToPage(targetPage); withFrameNanos { }; verticalHandoffPage = null
+                            } else {
+                                verticalAnim.snapTo(0f); isVerticalAnimating = false
+                            }
+                        }
+                    } else if (currentActiveTool == DrawingTool.NONE) {
+                        val now = System.currentTimeMillis()
+                        if (!wasScrollingOnDown && !wasMultiTouch && !movedBeyondSlop && (now - downTime) < 300L) {
+                            if (!currentDoubleTapZoom) {
+                                coroutineScope.launch { delay(25L); currentOnToggleControls() }
+                            } else if (now - lastTapTime < 280L && (downPos - lastTapPos).getDistance() < 120f) {
+                                pendingSingleTapJob?.cancel(); lastTapTime = 0L
+                                if (currentScale > 1.05f) onTransformUpdate(1f, 0f, 0f)
+                                else {
+                                    val targetScale = 2.3f.coerceAtMost(currentMaxZoom)
+                                    onTransformUpdate(
+                                        targetScale,
+                                        (downPos.x * (1f - targetScale)).coerceIn(-containerWidthPx * (targetScale - 1f), 0f),
+                                        (downPos.y * (1f - targetScale)).coerceIn(-containerHeightPx * (targetScale - 1f), 0f)
+                                    )
+                                }
+                            } else {
+                                lastTapTime = now; lastTapPos = downPos
+                                pendingSingleTapJob?.cancel()
+                                pendingSingleTapJob = coroutineScope.launch { delay(230L); currentOnToggleControls() }
+                            }
+                        }
+                    }
+                }
+            }
+            .pointerInput(containerWidthPx, containerHeightPx) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Final)
+                    if (down.type != PointerType.Touch) return@awaitEachGesture
+                    if (currentActiveTool.isInkTool && !currentStylusOnly) return@awaitEachGesture
+
+                    var moved = false
+                    val downPos = down.position
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    do {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Final)
+                        val touches = event.changes.filter { it.pressed && it.type == PointerType.Touch }
+                        if (touches.size != 1) break
+                        val ch = touches[0]
+                        if (ch.isConsumed) break
+                        if (!moved && (ch.position - downPos).getDistance() > touchSlop) moved = true
+
+                        if (currentScale > 1.001f) {
+                            val panChange = ch.position - ch.previousPosition
+                            if (panChange != Offset.Zero) {
+                                onTransformUpdate(
+                                    currentScale,
+                                    (currentOffsetX + panChange.x).coerceIn(-containerWidthPx * (currentScale - 1f), 0f),
+                                    (currentOffsetY + panChange.y).coerceIn(-containerHeightPx * (currentScale - 1f), 0f)
+                                )
+                                ch.consume()
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+
+                    if (!moved && currentActiveTool.toOverlayEditMode() != OverlayEditMode.READ_ONLY) {
+                        overlayCallbacks.onSelectItem(null)
+                    }
+                }
+            }
+    ) {
+        if (swipeDirection == SwipeDirection.VERTICAL) {
+            VerticalPager(
+                state = pagerState,
+                userScrollEnabled = allowFingerPager,
+                pageSpacing = 12.dp,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY
+                        transformOrigin = TransformOrigin(0f, 0f)
+                    }
+                    .onGloballyPositioned { pageLocator.contentCoords = it }
+            ) { pageIndex ->
+                PdfPageItem(
+                    controller, annotationState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
+                    penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
+                    selectedOverlayId, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
+                    FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true
+                )
+            }
+        } else {
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = allowFingerPager && !isVerticalDragging && !isVerticalAnimating,
+                pageSpacing = 12.dp,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY + activeVerticalOffset
+                        transformOrigin = TransformOrigin(0f, 0f)
+                    }
+                    .onGloballyPositioned { pageLocator.contentCoords = it }
+            ) { pageIndex ->
+                PdfPageItem(
+                    controller, annotationState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
+                    penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
+                    selectedOverlayId, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
+                    FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true
+                )
+            }
+
+            if (swipeDirection == SwipeDirection.BOTH && (isVerticalDragging || isVerticalAnimating) && activeVerticalOffset != 0f) {
+                val incomingPage = if (activeVerticalOffset < 0f) verticalBasePage + 1 else verticalBasePage - 1
+                if (incomingPage in 0 until controller.pageCount) {
+                    val incomingOffsetY = if (activeVerticalOffset < 0f) activeVerticalOffset + pageStridePx else activeVerticalOffset - pageStridePx
+                    Box(modifier = Modifier.fillMaxSize().graphicsLayer { translationY = incomingOffsetY }) {
+                        PdfPageItem(
+                            controller, annotationState, null, incomingPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
+                            penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
+                            null, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
+                            FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true
+                        )
+                    }
+                }
+            }
+
+            val handoffPage = verticalHandoffPage
+            if (handoffPage != null && handoffPage in 0 until controller.pageCount) {
+                Box(modifier = Modifier.fillMaxSize().background(backgroundColor)) {
+                    PdfPageItem(
+                        controller, annotationState, null, handoffPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
+                        penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
+                        null, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
+                        FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfPageItem(
+    controller: PdfController,
+    annotationState: PdfAnnotationState,
+    pageLocator: ViewportPageLocator?,
+    pageIndex: Int,
+    crossPageAxis: CrossPageAxis,
+    activeTool: DrawingTool,
+    drawingConfig: DrawingConfig,
+    stylusOnly: Boolean,
+    penColorArgb: Int,
+    highlighterColorArgb: Int,
+    penWidthNorm: Float,
+    highlighterWidthNorm: Float,
+    selectedOverlayId: Long?,
+    revealedTapeIds: Set<Long>,
+    overlayCallbacks: OverlayCallbacks,
+    renderWidthPx: Int,
+    containerWidthDp: Dp,
+    containerHeightDp: Dp,
+    fitMode: FitMode,
+    darkMode: DarkMode,
+    fillFullScreenBox: Boolean,
+    verticalPaddingDp: Dp = 6.dp
+) {
+    val preserveImagesDark = darkMode == DarkMode.ANATOMY_PRESERVE
+    var bitmap by remember(controller, pageIndex, preserveImagesDark) {
+        mutableStateOf(controller.getCachedPage(pageIndex, preserveImagesDark))
+    }
+
+    LaunchedEffect(controller, pageIndex, renderWidthPx, preserveImagesDark) {
+        bitmap = controller.renderPage(pageIndex, renderWidthPx, preserveImagesDark)
+    }
+
+    val colorFilter = remember(darkMode) {
+        if (darkMode == DarkMode.SMART_HUE) {
+            ColorFilter.colorMatrix(
+                ColorMatrix(
+                    floatArrayOf(
+                        0.517f, -1.287f, -0.130f, 0f, 245f,
+                        -0.383f, -0.387f, -0.130f, 0f, 245f,
+                        -0.383f, -1.287f, 0.770f, 0f, 245f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        } else null
+    }
+
+    val currentBitmap = bitmap
+    val aspectRatio = remember(currentBitmap, controller) {
+        if (currentBitmap != null && currentBitmap.height > 0) currentBitmap.width.toFloat() / currentBitmap.height
+        else controller.defaultAspectRatio
+    }
+
+    DisposableEffect(pageLocator, pageIndex) {
+        onDispose { pageLocator?.pageCoords?.remove(pageIndex) }
+    }
+
+    val paddingH = if (fillFullScreenBox) 8.dp else 16.dp
+    val paddingV = if (fillFullScreenBox) 8.dp else 12.dp
+    val maxPageWidth = (containerWidthDp - paddingH).coerceAtLeast(100.dp)
+    val maxPageHeight = (containerHeightDp - paddingV).coerceAtLeast(100.dp)
+
+    val (pageWidthDp, pageHeightDp) = if (fitMode == FitMode.FIT_PAGE) {
+        val widthLimitedHeight = maxPageWidth / aspectRatio
+        if (widthLimitedHeight <= maxPageHeight) maxPageWidth to widthLimitedHeight
+        else (maxPageHeight * aspectRatio) to maxPageHeight
+    } else maxPageWidth to (maxPageWidth / aspectRatio)
+
+    Box(
+        modifier = if (fillFullScreenBox) Modifier.fillMaxSize() else Modifier.fillMaxWidth().padding(vertical = verticalPaddingDp),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .width(pageWidthDp)
+                .height(pageHeightDp)
+                .onGloballyPositioned { coords ->
+                    if (pageLocator != null) {
+                        pageLocator.pageCoords[pageIndex] = coords
+                        pageLocator.pageAspects[pageIndex] = aspectRatio
+                    }
+                }
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .background(if (darkMode != DarkMode.LIGHT) Color(0xFF141414) else Color.White),
+            contentAlignment = Alignment.Center
+        ) {
+            if (currentBitmap != null) {
+                Image(
+                    bitmap = currentBitmap.asImageBitmap(),
+                    contentDescription = "Sayfa ${pageIndex + 1}",
+                    contentScale = ContentScale.Fit,
+                    colorFilter = colorFilter,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                drawingConfig.layerOrder.forEach { layer ->
+                    when (layer) {
+                        ContentLayer.IMAGE -> {
+                            PageImageOverlayLayer(
+                                pageIndex = pageIndex,
+                                pageCount = controller.pageCount,
+                                crossPageAxis = crossPageAxis,
+                                editable = activeTool == DrawingTool.IMAGE,
+                                imageNotes = annotationState.pageImageNotes(pageIndex),
+                                selectedItemId = selectedOverlayId,
+                                onSelectItem = overlayCallbacks.onSelectItem,
+                                onEditImageCrop = overlayCallbacks.onEditImageCrop,
+                                onDuplicateImage = overlayCallbacks.onDuplicateImage,
+                                onUpdateImageNote = { p, item -> annotationState.updateImageNote(p, item) },
+                                onMoveImageToPage = overlayCallbacks.onMoveImageToPage,
+                                onDeleteImageNote = { p, id -> annotationState.removeImageNote(p, id) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        ContentLayer.INK -> {
+                            PageAnnotationCanvas(
+                                pageIndex = pageIndex,
+                                strokes = annotationState.pageStrokes(pageIndex),
+                                isDarkPage = darkMode != DarkMode.LIGHT,
+                                activeTool = activeTool,
+                                penStyle = drawingConfig.penStyle,
+                                shapeSnapEnabled = drawingConfig.shapeSnapEnabled,
+                                eraserMode = drawingConfig.eraserMode,
+                                eraserRadiusNorm = drawingConfig.eraserRadiusNorm,
+                                stylusOnly = stylusOnly,
+                                penColorArgb = penColorArgb,
+                                highlighterColorArgb = highlighterColorArgb,
+                                penWidthNorm = penWidthNorm,
+                                highlighterWidthNorm = highlighterWidthNorm,
+                                onStrokeFinished = { pIdx, stroke -> annotationState.addStroke(pIdx, stroke) },
+                                onEraseAt = { pIdx, normPos, aspect, sessionId ->
+                                    annotationState.eraseAt(
+                                        pageIndex = pIdx,
+                                        normPos = normPos,
+                                        pageAspectRatio = aspect,
+                                        eraserMode = drawingConfig.eraserMode,
+                                        eraserRadiusNorm = drawingConfig.eraserRadiusNorm,
+                                        sessionId = sessionId
+                                    )
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        ContentLayer.TEXT -> {
+                            PageTextOverlayLayer(
+                                pageIndex = pageIndex,
+                                pageCount = controller.pageCount,
+                                crossPageAxis = crossPageAxis,
+                                editable = activeTool == DrawingTool.TEXT,
+                                textNotes = annotationState.pageTextNotes(pageIndex),
+                                selectedItemId = selectedOverlayId,
+                                onSelectItem = overlayCallbacks.onSelectItem,
+                                onEditTextNote = overlayCallbacks.onEditTextNote,
+                                onDuplicateText = overlayCallbacks.onDuplicateText,
+                                onUpdateTextNote = { p, item -> annotationState.updateTextNote(p, item) },
+                                onMoveTextToPage = overlayCallbacks.onMoveTextToPage,
+                                onDeleteTextNote = { p, id -> annotationState.removeTextNote(p, id) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                }
+
+                PageTapeOverlayLayer(
+                    pageIndex = pageIndex,
+                    pageCount = controller.pageCount,
+                    crossPageAxis = crossPageAxis,
+                    editMode = activeTool.toOverlayEditMode(),
+                    studyTapes = annotationState.pageStudyTapes(pageIndex),
+                    selectedItemId = selectedOverlayId,
+                    revealedTapeIds = revealedTapeIds,
+                    onToggleTapeReveal = overlayCallbacks.onToggleTapeReveal,
+                    onSelectItem = overlayCallbacks.onSelectItem,
+                    onDuplicateTape = overlayCallbacks.onDuplicateTape,
+                    onUpdateStudyTape = { p, item -> annotationState.updateStudyTape(p, item) },
+                    onMoveTapeToPage = overlayCallbacks.onMoveTapeToPage,
+                    onDeleteStudyTape = { p, id -> annotationState.removeStudyTape(p, id) },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                CircularProgressIndicator()
+            }
+        }
+    }
+}
