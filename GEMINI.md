@@ -83,6 +83,9 @@ Tek `:app` modülü; tüm ana kaynaklar `app/src/main/java/com/example/tippdf/` 
 - Yalnızca istenen göreve odaklan; çalışan mevcut özellikleri (özellikle jest, S-Pen/kalem ve katman davranışlarını) talep edilmedikçe yeniden yazma veya refaktör etme.
 - Kod değişikliği yaptıktan sonra derleme hatası kalmadığını doğrulamak için `./gradlew assembleDebug` komutunu çalıştır; hata çıkarsa kendin düzelt.
 - Belirsiz bir nokta olduğunda tahminde bulunmak yerine kullanıcıya sor.
+- Kullanıcı açıkça istemedikçe `applicationId` (`com.example.tippdf`) ve paket adını kesinlikle değiştirme.
+- Kullanıcı açıkça istemedikçe `release` build içindeki R8/optimizasyon ayarını (`release.optimization.enable = false`) değiştirme.
+- Küçük görevler sırasında talep edilmedikçe büyük dosyaları (`MainActivity.kt`, `InfiniteNotebook.kt` vb.) bölme veya yeniden yapılandırma.
 
 ## 6. Bilinen Sınırlılıklar ve Odak Alanları
 - **Dikey Telefon Ekranı ve Arayüz Yoğunluğu:**
