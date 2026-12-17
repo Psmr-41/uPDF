@@ -659,7 +659,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun ReaderWindowEffects(immersive: Boolean, keepScreenOn: Boolean) {
+internal fun ReaderWindowEffects(immersive: Boolean, keepScreenOn: Boolean) {
     val view = LocalView.current
     DisposableEffect(view, immersive, keepScreenOn) {
         val activity = view.context.findActivity()
@@ -1086,7 +1086,6 @@ fun TipPdfApp(
     Box(modifier = Modifier.fillMaxSize()) {
         when {
         activeNotebook != null -> {
-            ReaderWindowEffects(immersive = false, keepScreenOn = viewerSettings.keepScreenOn)
             InfiniteNotebookScreen(
                 meta = activeNotebook,
                 drawingConfig = drawingConfig,
@@ -1098,7 +1097,9 @@ fun TipPdfApp(
                 onClose = {
                     activeNotebookId = null
                     notebooks = InfiniteNotebookStore.loadList(context)
-                }
+                },
+                immersiveMode = viewerSettings.immersiveMode,
+                keepScreenOn = viewerSettings.keepScreenOn
             )
         }
 

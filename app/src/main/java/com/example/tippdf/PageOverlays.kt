@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -62,6 +63,7 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
@@ -115,7 +117,7 @@ data class TextNoteItem(
     val fontId: String = CustomFontStore.FONT_SANS,
     val fontSizeNorm: Float = 0.026f,
     val colorArgb: Int = 0xFF151518.toInt(),
-    val bgColorArgb: Int = 0xE6FFF9C4.toInt(),
+    val bgColorArgb: Int = 0x00000000,
     val bold: Boolean = false,
     val italic: Boolean = false,
     val underline: Boolean = false,
@@ -177,6 +179,59 @@ object OverlayPalettes {
         0xFFEC407A.toInt(),
         0xFF546E7A.toInt()
     )
+}
+
+data class TextNoteStylePrefs(
+    val fontId: String = CustomFontStore.FONT_SANS,
+    val fontSizeNorm: Float = 0.026f,
+    val colorArgb: Int = OverlayPalettes.textColors[0],
+    val bgColorArgb: Int = OverlayPalettes.textBgColors[0],
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val alignment: TextAlignOption = TextAlignOption.LEFT
+)
+
+object TextNoteStyleStore {
+    private const val PREFS_NAME = "tip_pdf_text_note_style"
+    private const val KEY_JSON = "style_v1"
+
+    fun load(context: Context): TextNoteStylePrefs {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_JSON, null) ?: return TextNoteStylePrefs()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val savedFontId = obj.optString("fontId", CustomFontStore.FONT_SANS)
+                .ifBlank { CustomFontStore.FONT_SANS }
+            TextNoteStylePrefs(
+                fontId = savedFontId,
+                fontSizeNorm = obj.optDouble("fontSizeNorm", 0.026).toFloat().coerceIn(0.013f, 0.065f),
+                colorArgb = obj.optInt("colorArgb", OverlayPalettes.textColors[0]),
+                bgColorArgb = obj.optInt("bgColorArgb", OverlayPalettes.textBgColors[0]),
+                bold = obj.optBoolean("bold", false),
+                italic = obj.optBoolean("italic", false),
+                underline = obj.optBoolean("underline", false),
+                alignment = TextAlignOption.fromName(obj.optString("alignment", ""))
+            )
+        }.getOrDefault(TextNoteStylePrefs())
+    }
+
+    fun save(context: Context, prefs: TextNoteStylePrefs) {
+        val obj = JSONObject().apply {
+            put("fontId", prefs.fontId)
+            put("fontSizeNorm", prefs.fontSizeNorm.coerceIn(0.013f, 0.065f).toDouble())
+            put("colorArgb", prefs.colorArgb)
+            put("bgColorArgb", prefs.bgColorArgb)
+            put("bold", prefs.bold)
+            put("italic", prefs.italic)
+            put("underline", prefs.underline)
+            put("alignment", prefs.alignment.name)
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_JSON, obj.toString())
+            .apply()
+    }
 }
 
 object OverlayImageStore {
@@ -1833,15 +1888,31 @@ fun TextNoteEditorDialog(
     var fonts by remember { mutableStateOf(CustomFontStore.loadAll(context)) }
     var fontError by remember { mutableStateOf<String?>(null) }
 
+    val savedDefaults = remember(initialNote) {
+        if (initialNote == null) TextNoteStyleStore.load(context) else null
+    }
+    val initialFontId = remember(initialNote, savedDefaults) {
+        val candidate = initialNote?.fontId ?: savedDefaults?.fontId ?: CustomFontStore.FONT_SANS
+        if (fonts.any { it.id == candidate }) candidate else CustomFontStore.FONT_SANS
+    }
+
     var text by remember(initialNote) { mutableStateOf(initialNote?.text ?: "") }
-    var fontId by remember(initialNote) { mutableStateOf(initialNote?.fontId ?: CustomFontStore.FONT_SANS) }
-    var fontSizeNorm by remember(initialNote) { mutableFloatStateOf(initialNote?.fontSizeNorm ?: 0.026f) }
-    var colorArgb by remember(initialNote) { mutableIntStateOf(initialNote?.colorArgb ?: OverlayPalettes.textColors[0]) }
-    var bgColorArgb by remember(initialNote) { mutableIntStateOf(initialNote?.bgColorArgb ?: OverlayPalettes.textBgColors[1]) }
-    var bold by remember(initialNote) { mutableStateOf(initialNote?.bold ?: false) }
-    var italic by remember(initialNote) { mutableStateOf(initialNote?.italic ?: false) }
-    var underline by remember(initialNote) { mutableStateOf(initialNote?.underline ?: false) }
-    var alignment by remember(initialNote) { mutableStateOf(initialNote?.alignment ?: TextAlignOption.LEFT) }
+    var fontId by remember(initialNote) { mutableStateOf(initialFontId) }
+    var fontSizeNorm by remember(initialNote) {
+        mutableFloatStateOf(initialNote?.fontSizeNorm ?: savedDefaults?.fontSizeNorm ?: 0.026f)
+    }
+    var colorArgb by remember(initialNote) {
+        mutableIntStateOf(initialNote?.colorArgb ?: savedDefaults?.colorArgb ?: OverlayPalettes.textColors[0])
+    }
+    var bgColorArgb by remember(initialNote) {
+        mutableIntStateOf(initialNote?.bgColorArgb ?: savedDefaults?.bgColorArgb ?: OverlayPalettes.textBgColors[0])
+    }
+    var bold by remember(initialNote) { mutableStateOf(initialNote?.bold ?: savedDefaults?.bold ?: false) }
+    var italic by remember(initialNote) { mutableStateOf(initialNote?.italic ?: savedDefaults?.italic ?: false) }
+    var underline by remember(initialNote) { mutableStateOf(initialNote?.underline ?: savedDefaults?.underline ?: false) }
+    var alignment by remember(initialNote) {
+        mutableStateOf(initialNote?.alignment ?: savedDefaults?.alignment ?: TextAlignOption.LEFT)
+    }
 
     val fontPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -1892,8 +1963,13 @@ fun TextNoteEditorDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
+                val previewBgColor = when {
+                    bgColorArgb != 0 -> Color(bgColorArgb)
+                    Color(colorArgb).luminance() < 0.45f -> Color(0xFFE8EAF0)
+                    else -> Color(0xFF262832)
+                }
                 Surface(
-                    color = if (bgColorArgb != 0) Color(bgColorArgb) else Color(0xFF262832),
+                    color = previewBgColor,
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
                     modifier = Modifier.fillMaxWidth()
@@ -2043,6 +2119,30 @@ fun TextNoteEditorDialog(
                         onClick = {
                             val trimmed = text.trim()
                             if (trimmed.isEmpty()) return@Button
+                            val styleChanged = initialNote == null ||
+                                fontId != initialFontId ||
+                                abs(fontSizeNorm - initialNote.fontSizeNorm) > 0.0001f ||
+                                colorArgb != initialNote.colorArgb ||
+                                bgColorArgb != initialNote.bgColorArgb ||
+                                bold != initialNote.bold ||
+                                italic != initialNote.italic ||
+                                underline != initialNote.underline ||
+                                alignment != initialNote.alignment
+                            if (styleChanged) {
+                                TextNoteStyleStore.save(
+                                    context,
+                                    TextNoteStylePrefs(
+                                        fontId = fontId,
+                                        fontSizeNorm = fontSizeNorm,
+                                        colorArgb = colorArgb,
+                                        bgColorArgb = bgColorArgb,
+                                        bold = bold,
+                                        italic = italic,
+                                        underline = underline,
+                                        alignment = alignment
+                                    )
+                                )
+                            }
                             val saved = TextNoteItem(
                                 id = initialNote?.id ?: nextUniqueId(),
                                 xNorm = initialNote?.xNorm ?: spawnXNorm,

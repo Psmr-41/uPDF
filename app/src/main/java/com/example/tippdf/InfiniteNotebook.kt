@@ -772,7 +772,9 @@ fun InfiniteNotebookScreen(
     drawingConfig: DrawingConfig,
     onUpdateDrawingConfig: (DrawingConfig) -> Unit,
     onOpenExportedPdf: (Uri, String) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    immersiveMode: Boolean = true,
+    keepScreenOn: Boolean = true
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -893,6 +895,18 @@ fun InfiniteNotebookScreen(
     var showLayerDialog by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
+
+    ReaderWindowEffects(
+        immersive = immersiveMode &&
+                textEditReq == null &&
+                editingImageCrop == null &&
+                editingColorSlot == null &&
+                editingSizeSlot == null &&
+                !showLayerDialog &&
+                !showClearDialog &&
+                !showExportDialog,
+        keepScreenOn = keepScreenOn
+    )
 
     val maxContentY = remember(strokes, textNotes, imageNotes) {
         var maxY = 0f
