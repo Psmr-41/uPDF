@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -1131,18 +1132,22 @@ fun InfiniteNotebookScreen(
                 val paperLocalHDp = with(density) { paperLocalH.toDp() }
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .wrapContentHeight(align = Alignment.Top, unbounded = true)
-                        .height(paperLocalHDp)
-                        .graphicsLayer {
-                            compositingStrategy = CompositingStrategy.Offscreen
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = offsetX
-                            transformOrigin = TransformOrigin(0f, 0f)
-                        }
-                        .background(Color(meta.paperTheme.bgArgb))
+                        .fillMaxSize()
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                            .height(paperLocalHDp)
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = offsetX
+                                transformOrigin = TransformOrigin(0f, 0f)
+                            }
+                            .background(Color(meta.paperTheme.bgArgb))
+                    ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         drawInfinitePaperBackground(
                             sheetW = sheetW,
@@ -1319,15 +1324,16 @@ fun InfiniteNotebookScreen(
                                                                     val liveEnd = toWorld(ch.position, ch.pressure)
                                                                     activeStroke = InkStroke(strokeId, strokeType, pStyle, colorArgb, widthNorm, buildInfiniteSnappedLine(startW, liveEnd))
                                                                 } else if (snappedType == null) {
+                                                                    val minPointDist = (1.6f / currentScale.coerceAtLeast(1f)).coerceAtLeast(0.28f)
                                                                     var added = false
                                                                     ch.historical.forEach { h ->
-                                                                        if ((h.position - lastRaw).getDistance() >= 1.8f) {
+                                                                        if ((h.position - lastRaw).getDistance() >= minPointDist) {
                                                                             pts.add(toWorld(h.position, ch.pressure))
                                                                             lastRaw = h.position
                                                                             added = true
                                                                         }
                                                                     }
-                                                                    if ((ch.position - lastRaw).getDistance() >= 1.8f) {
+                                                                    if ((ch.position - lastRaw).getDistance() >= minPointDist) {
                                                                         pts.add(toWorld(ch.position, ch.pressure))
                                                                         lastRaw = ch.position
                                                                         added = true
@@ -1335,7 +1341,7 @@ fun InfiniteNotebookScreen(
                                                                     if (added) {
                                                                         activeStroke = InkStroke(strokeId, strokeType, pStyle, colorArgb, widthNorm, pts.toList())
                                                                     }
-                                                                    val holdSlop = 4.5f / currentScale.coerceAtMost(1f)
+                                                                    val holdSlop = (4.5f / currentScale.coerceAtLeast(0.55f)).coerceIn(0.6f, 9f)
                                                                     if ((ch.position - holdAnchor).getDistance() >= holdSlop) {
                                                                         holdAnchor = ch.position
                                                                         scheduleSnap()
@@ -1364,28 +1370,38 @@ fun InfiniteNotebookScreen(
                                 Canvas(modifier = Modifier.fillMaxSize().then(inkGestureMod)) {
                                     val visibleTopNorm = scrollYNorm - 0.5f
                                     val visibleBottomNorm = scrollYNorm + (viewportH / (sheetW * scale)) + 0.5f
-                                    withTransform({ translate(top = -scrollYPx) }) {
-                                        strokes.forEach { s ->
-                                            if (s.tool == StrokeToolType.HIGHLIGHTER &&
-                                                s.points.any { it.y in visibleTopNorm..visibleBottomNorm }
-                                            ) drawInkStroke(s, sheetW, sheetW, isDarkPaper)
-                                        }
-                                        activeStroke?.let { if (it.tool == StrokeToolType.HIGHLIGHTER) drawInkStroke(it, sheetW, sheetW, isDarkPaper) }
+                                    clipRect(0f, 0f, size.width, size.height) {
+                                        withTransform({ translate(top = -scrollYPx) }) {
+                                            strokes.forEach { s ->
+                                                if (s.tool == StrokeToolType.HIGHLIGHTER &&
+                                                    s.points.any { it.y in visibleTopNorm..visibleBottomNorm }
+                                                ) drawInkStroke(s, sheetW, sheetW, isDarkPaper, zoomScale = scale, usePathCache = true)
+                                            }
+                                            activeStroke?.let {
+                                                if (it.tool == StrokeToolType.HIGHLIGHTER) {
+                                                    drawInkStroke(it, sheetW, sheetW, isDarkPaper, zoomScale = scale, usePathCache = false)
+                                                }
+                                            }
 
-                                        strokes.forEach { s ->
-                                            if (s.tool == StrokeToolType.PEN &&
-                                                s.points.any { it.y in visibleTopNorm..visibleBottomNorm }
-                                            ) drawInkStroke(s, sheetW, sheetW, isDarkPaper)
+                                            strokes.forEach { s ->
+                                                if (s.tool == StrokeToolType.PEN &&
+                                                    s.points.any { it.y in visibleTopNorm..visibleBottomNorm }
+                                                ) drawInkStroke(s, sheetW, sheetW, isDarkPaper, zoomScale = scale, usePathCache = true)
+                                            }
+                                            activeStroke?.let {
+                                                if (it.tool == StrokeToolType.PEN) {
+                                                    drawInkStroke(it, sheetW, sheetW, isDarkPaper, zoomScale = scale, usePathCache = false)
+                                                }
+                                            }
                                         }
-                                        activeStroke?.let { if (it.tool == StrokeToolType.PEN) drawInkStroke(it, sheetW, sheetW, isDarkPaper) }
-                                    }
 
-                                    eraserCursor?.let { center ->
-                                        val r = max(8f, drawingConfig.eraserRadiusNorm * sheetW)
-                                        val fill = if (drawingConfig.eraserMode == EraserMode.AREA) Color(0x4540C4FF) else Color(0x45FF5252)
-                                        val ring = if (drawingConfig.eraserMode == EraserMode.AREA) Color(0xFF40C4FF) else Color(0xFFFF5252)
-                                        drawCircle(color = fill, radius = r, center = center)
-                                        drawCircle(color = ring, radius = r, center = center, style = Stroke(width = 2.2f / scale.coerceAtMost(1f)))
+                                        eraserCursor?.let { center ->
+                                            val r = max(8f, drawingConfig.eraserRadiusNorm * sheetW)
+                                            val fill = if (drawingConfig.eraserMode == EraserMode.AREA) Color(0x4540C4FF) else Color(0x45FF5252)
+                                            val ring = if (drawingConfig.eraserMode == EraserMode.AREA) Color(0xFF40C4FF) else Color(0xFFFF5252)
+                                            drawCircle(color = fill, radius = r, center = center)
+                                            drawCircle(color = ring, radius = r, center = center, style = Stroke(width = 2.2f / scale.coerceAtLeast(0.55f)))
+                                        }
                                     }
                                 }
                             }
@@ -1435,6 +1451,7 @@ fun InfiniteNotebookScreen(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }

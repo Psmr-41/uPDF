@@ -16,6 +16,7 @@ import android.net.Uri
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -23,14 +24,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
@@ -1148,6 +1152,55 @@ private fun pointToSegmentDist(px: Float, py: Float, x1: Float, y1: Float, x2: F
     return hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 }
 
+private data class StrokePathCacheKey(
+    val strokeId: Long,
+    val pointCount: Int,
+    val widthBits: Int,
+    val heightBits: Int,
+    val widthQuantized: Int,
+    val isCalligraphy: Boolean
+)
+
+private object StrokePathCache {
+    private val cache = LruCache<StrokePathCacheKey, Path>(768)
+
+    fun getSmoothPath(stroke: InkStroke, widthPx: Float, heightPx: Float, allowCache: Boolean): Path {
+        if (!allowCache) return buildSmoothStrokePath(stroke.points, widthPx, heightPx)
+        val key = StrokePathCacheKey(
+            strokeId = stroke.id,
+            pointCount = stroke.points.size,
+            widthBits = widthPx.toBits(),
+            heightBits = heightPx.toBits(),
+            widthQuantized = 0,
+            isCalligraphy = false
+        )
+        return cache.get(key) ?: buildSmoothStrokePath(stroke.points, widthPx, heightPx).also {
+            cache.put(key, it)
+        }
+    }
+
+    fun getCalligraphyPath(
+        stroke: InkStroke,
+        widthPx: Float,
+        heightPx: Float,
+        baseWidthPx: Float,
+        allowCache: Boolean
+    ): Path {
+        if (!allowCache) return buildCalligraphyStrokePath(stroke.points, widthPx, heightPx, baseWidthPx)
+        val key = StrokePathCacheKey(
+            strokeId = stroke.id,
+            pointCount = stroke.points.size,
+            widthBits = widthPx.toBits(),
+            heightBits = heightPx.toBits(),
+            widthQuantized = (baseWidthPx * 20f).roundToInt(),
+            isCalligraphy = true
+        )
+        return cache.get(key) ?: buildCalligraphyStrokePath(stroke.points, widthPx, heightPx, baseWidthPx).also {
+            cache.put(key, it)
+        }
+    }
+}
+
 private fun buildSmoothStrokePath(points: List<NormPoint>, widthPx: Float, heightPx: Float): Path {
     val path = Path()
     if (points.isEmpty()) return path
@@ -1155,16 +1208,24 @@ private fun buildSmoothStrokePath(points: List<NormPoint>, widthPx: Float, heigh
     val y0 = points[0].y * heightPx
     if (points.size == 1) {
         path.moveTo(x0, y0)
-        path.lineTo(x0 + 0.1f, y0 + 0.1f)
+        path.lineTo(x0 + 0.05f, y0 + 0.05f)
+        return path
+    }
+    if (points.size == 2) {
+        path.moveTo(x0, y0)
+        path.lineTo(points[1].x * widthPx, points[1].y * heightPx)
         return path
     }
     path.moveTo(x0, y0)
+    val x1 = points[1].x * widthPx
+    val y1 = points[1].y * heightPx
+    path.lineTo((x0 + x1) * 0.5f, (y0 + y1) * 0.5f)
     for (i in 1 until points.size - 1) {
-        val x1 = points[i].x * widthPx
-        val y1 = points[i].y * heightPx
-        val x2 = points[i + 1].x * widthPx
-        val y2 = points[i + 1].y * heightPx
-        path.quadraticTo(x1, y1, (x1 + x2) * 0.5f, (y1 + y2) * 0.5f)
+        val cx = points[i].x * widthPx
+        val cy = points[i].y * heightPx
+        val nx = points[i + 1].x * widthPx
+        val ny = points[i + 1].y * heightPx
+        path.quadraticTo(cx, cy, (cx + nx) * 0.5f, (cy + ny) * 0.5f)
     }
     val last = points.last()
     path.lineTo(last.x * widthPx, last.y * heightPx)
@@ -1193,67 +1254,128 @@ internal fun buildSnappedLinePoints(start: NormPoint, end: NormPoint, aspect: Fl
     }
 }
 
-private fun DrawScope.drawCalligraphyStroke(
+private fun buildCalligraphyStrokePath(
     points: List<NormPoint>,
     w: Float,
     h: Float,
-    baseWidthPx: Float,
-    color: Color
-) {
-    if (points.isEmpty()) return
+    baseWidthPx: Float
+): Path {
+    val path = Path().apply { fillType = PathFillType.NonZero }
+    if (points.isEmpty()) return path
+
     val x0 = points[0].x * w
     val y0 = points[0].y * h
     if (points.size == 1) {
-        drawCircle(color = color, radius = max(1.1f, baseWidthPx * 0.6f), center = Offset(x0, y0))
-        return
+        val r = max(0.45f, baseWidthPx * 0.6f)
+        path.addOval(Rect(x0 - r, y0 - r, x0 + r, y0 + r))
+        return path
+    }
+
+    // Yumuşak eğri noktaları (orta-nokta quadratic alt-örnekleme)
+    val subSteps = if (points.size <= 300) 2 else 1
+    val smoothX = FloatArray(points.size * subSteps + 2)
+    val smoothY = FloatArray(points.size * subSteps + 2)
+    val smoothP = FloatArray(points.size * subSteps + 2)
+    var smoothCount = 0
+
+    fun pushSample(sx: Float, sy: Float, sp: Float) {
+        if (smoothCount < smoothX.size) {
+            smoothX[smoothCount] = sx
+            smoothY[smoothCount] = sy
+            smoothP[smoothCount] = sp
+            smoothCount++
+        }
+    }
+
+    pushSample(x0, y0, points[0].pressure)
+    if (points.size == 2) {
+        pushSample(points[1].x * w, points[1].y * h, points[1].pressure)
+    } else {
+        var prevMx = (x0 + points[1].x * w) * 0.5f
+        var prevMy = (y0 + points[1].y * h) * 0.5f
+        var prevMp = (points[0].pressure + points[1].pressure) * 0.5f
+        pushSample(prevMx, prevMy, prevMp)
+
+        for (i in 1 until points.size - 1) {
+            val cx = points[i].x * w
+            val cy = points[i].y * h
+            val cp = points[i].pressure
+            val nx = points[i + 1].x * w
+            val ny = points[i + 1].y * h
+            val np = points[i + 1].pressure
+            val mx = (cx + nx) * 0.5f
+            val my = (cy + ny) * 0.5f
+            val mp = (cp + np) * 0.5f
+
+            for (step in 1..subSteps) {
+                val t = step.toFloat() / subSteps.toFloat()
+                val inv = 1f - t
+                val qx = inv * inv * prevMx + 2f * inv * t * cx + t * t * mx
+                val qy = inv * inv * prevMy + 2f * inv * t * cy + t * t * my
+                val qp = prevMp + (mp - prevMp) * t
+                pushSample(qx, qy, qp)
+            }
+            prevMx = mx
+            prevMy = my
+            prevMp = mp
+        }
+        val last = points.last()
+        pushSample(last.x * w, last.y * h, last.pressure)
     }
 
     val nibAngleRad = -38.0 * PI / 180.0
-    var prevRadius = max(0.75f, baseWidthPx * 0.42f)
-    drawCircle(color = color, radius = prevRadius, center = Offset(x0, y0))
+    val minRadius = max(0.25f, baseWidthPx * 0.22f)
+    var prevRadius = max(minRadius, baseWidthPx * 0.42f)
+    path.addOval(Rect(smoothX[0] - prevRadius, smoothY[0] - prevRadius, smoothX[0] + prevRadius, smoothY[0] + prevRadius))
 
-    val quadPath = Path()
-    for (i in 0 until points.lastIndex) {
-        val x1 = points[i].x * w
-        val y1 = points[i].y * h
-        val x2 = points[i + 1].x * w
-        val y2 = points[i + 1].y * h
+    for (i in 0 until smoothCount - 1) {
+        val x1 = smoothX[i]
+        val y1 = smoothY[i]
+        val x2 = smoothX[i + 1]
+        val y2 = smoothY[i + 1]
         val dx = x2 - x1
         val dy = y2 - y1
         val segLen = hypot(dx, dy)
-        if (segLen < 0.25f) continue
+        if (segLen < 0.05f) continue
 
         val segAngle = atan2(dy.toDouble(), dx.toDouble())
         val angleFactor = 0.24f + 1.06f * abs(sin(segAngle - nibAngleRad)).toFloat()
-        val avgPressure = ((points[i].pressure + points[i + 1].pressure) * 0.5f).coerceIn(0.05f, 1f)
+        val avgPressure = ((smoothP[i] + smoothP[i + 1]) * 0.5f).coerceIn(0.05f, 1f)
         val pressureFactor = 0.48f + 1.12f * avgPressure.pow(0.85f)
-        val targetRadius = max(0.65f, (baseWidthPx * 0.56f) * angleFactor * pressureFactor)
+        val targetRadius = max(minRadius, (baseWidthPx * 0.56f) * angleFactor * pressureFactor)
 
         val r1 = prevRadius
-        val r2 = prevRadius * 0.32f + targetRadius * 0.68f
+        val r2 = prevRadius * 0.35f + targetRadius * 0.65f
         prevRadius = r2
 
         val nx = -dy / segLen
         val ny = dx / segLen
 
-        quadPath.reset()
-        quadPath.moveTo(x1 + nx * r1, y1 + ny * r1)
-        quadPath.lineTo(x2 + nx * r2, y2 + ny * r2)
-        quadPath.lineTo(x2 - nx * r2, y2 - ny * r2)
-        quadPath.lineTo(x1 - nx * r1, y1 - ny * r1)
-        quadPath.close()
-
-        drawPath(path = quadPath, color = color)
-        drawCircle(color = color, radius = r2, center = Offset(x2, y2))
+        path.moveTo(x1 + nx * r1, y1 + ny * r1)
+        path.lineTo(x2 + nx * r2, y2 + ny * r2)
+        path.lineTo(x2 - nx * r2, y2 - ny * r2)
+        path.lineTo(x1 - nx * r1, y1 - ny * r1)
+        path.close()
+        path.addOval(Rect(x2 - r2, y2 - r2, x2 + r2, y2 + r2))
     }
+    return path
 }
 
-internal fun DrawScope.drawInkStroke(stroke: InkStroke, w: Float, h: Float, isDarkPage: Boolean) {
-    val strokePx = max(1.5f, stroke.widthNorm * w)
+internal fun DrawScope.drawInkStroke(
+    stroke: InkStroke,
+    w: Float,
+    h: Float,
+    isDarkPage: Boolean,
+    zoomScale: Float = 1f,
+    usePathCache: Boolean = true
+) {
+    val safeScale = zoomScale.coerceAtLeast(0.5f)
+    val minStrokeLocal = (0.9f / safeScale).coerceIn(0.15f, 1.8f)
+    val strokePx = max(minStrokeLocal, stroke.widthNorm * w)
     val baseColor = Color(stroke.colorArgb)
 
     if (stroke.tool == StrokeToolType.HIGHLIGHTER) {
-        val path = buildSmoothStrokePath(stroke.points, w, h)
+        val path = StrokePathCache.getSmoothPath(stroke, w, h, usePathCache)
         if (isDarkPage) {
             val darkHlColor = Color(
                 red = (baseColor.red * 0.52f).coerceIn(0f, 0.52f),
@@ -1287,7 +1409,7 @@ internal fun DrawScope.drawInkStroke(stroke: InkStroke, w: Float, h: Float, isDa
     when (stroke.penStyle) {
         PenStyle.BALLPOINT -> {
             drawPath(
-                path = buildSmoothStrokePath(stroke.points, w, h),
+                path = StrokePathCache.getSmoothPath(stroke, w, h, usePathCache),
                 color = baseColor,
                 style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
                 blendMode = BlendMode.SrcOver
@@ -1297,7 +1419,7 @@ internal fun DrawScope.drawInkStroke(stroke: InkStroke, w: Float, h: Float, isDa
             val dashOn = max(strokePx * 3.2f, 10f)
             val dashOff = max(strokePx * 2.2f, 7f)
             drawPath(
-                path = buildSmoothStrokePath(stroke.points, w, h),
+                path = StrokePathCache.getSmoothPath(stroke, w, h, usePathCache),
                 color = baseColor,
                 style = Stroke(
                     width = strokePx,
@@ -1309,11 +1431,14 @@ internal fun DrawScope.drawInkStroke(stroke: InkStroke, w: Float, h: Float, isDa
             )
         }
         PenStyle.PENCIL -> {
-            val path = buildSmoothStrokePath(stroke.points, w, h)
+            val path = StrokePathCache.getSmoothPath(stroke, w, h, usePathCache)
             drawPath(path, baseColor.copy(alpha = 0.24f), style = Stroke(strokePx * 1.45f, cap = StrokeCap.Round, join = StrokeJoin.Round))
             drawPath(path, baseColor.copy(alpha = 0.72f), style = Stroke(strokePx * 0.88f, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
-        PenStyle.FOUNTAIN -> drawCalligraphyStroke(stroke.points, w, h, strokePx, baseColor)
+        PenStyle.FOUNTAIN -> {
+            val path = StrokePathCache.getCalligraphyPath(stroke, w, h, strokePx, usePathCache)
+            drawPath(path = path, color = baseColor, blendMode = BlendMode.SrcOver)
+        }
     }
 }
 
@@ -1335,6 +1460,7 @@ fun PageAnnotationCanvas(
     highlighterWidthNorm: Float,
     onStrokeFinished: (pageIndex: Int, stroke: InkStroke) -> Unit,
     onEraseAt: (pageIndex: Int, normPos: NormPoint, pageAspectRatio: Float, sessionId: Long) -> Unit,
+    zoomScale: Float = 1f,
     modifier: Modifier = Modifier
 ) {
     var activeStroke by remember(pageIndex) { mutableStateOf<InkStroke?>(null) }
@@ -1355,6 +1481,7 @@ fun PageAnnotationCanvas(
     val currentHighlighterWidth by rememberUpdatedState(highlighterWidthNorm)
     val currentOnStrokeFinished by rememberUpdatedState(onStrokeFinished)
     val currentOnEraseAt by rememberUpdatedState(onEraseAt)
+    val currentZoomScale by rememberUpdatedState(zoomScale)
 
     val pointerModifier = if (activeTool.isInkTool) {
         Modifier.pointerInput(pageIndex) {
@@ -1504,15 +1631,16 @@ fun PageAnnotationCanvas(
                                             buildSnappedLinePoints(startNorm, liveEnd, aspect)
                                         )
                                     } else if (snappedNow == null) {
+                                        val minPointDist = (1.6f / currentZoomScale.coerceAtLeast(1f)).coerceAtLeast(0.28f)
                                         var added = false
                                         ch.historical.forEach { hist ->
-                                            if ((hist.position - lastRaw).getDistance() >= 1.8f) {
+                                            if ((hist.position - lastRaw).getDistance() >= minPointDist) {
                                                 pts.add(toNorm(hist.position, ch.pressure))
                                                 lastRaw = hist.position
                                                 added = true
                                             }
                                         }
-                                        if ((ch.position - lastRaw).getDistance() >= 1.8f) {
+                                        if ((ch.position - lastRaw).getDistance() >= minPointDist) {
                                             pts.add(toNorm(ch.position, ch.pressure))
                                             lastRaw = ch.position
                                             added = true
@@ -1520,7 +1648,8 @@ fun PageAnnotationCanvas(
                                         if (added) {
                                             activeStroke = InkStroke(strokeId, strokeType, activePenStyle, colorArgb, widthNorm, pts.toList())
                                         }
-                                        if ((ch.position - holdAnchor).getDistance() >= 4.5f) {
+                                        val holdSlop = (4.5f / currentZoomScale.coerceAtLeast(0.55f)).coerceIn(0.6f, 9f)
+                                        if ((ch.position - holdAnchor).getDistance() >= holdSlop) {
                                             holdAnchor = ch.position
                                             scheduleShapeSnap()
                                         }
@@ -1553,18 +1682,41 @@ fun PageAnnotationCanvas(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
 
-        strokes.forEach { if (it.tool == StrokeToolType.HIGHLIGHTER) drawInkStroke(it, w, h, isDarkPage) }
-        activeStroke?.let { if (it.tool == StrokeToolType.HIGHLIGHTER) drawInkStroke(it, w, h, isDarkPage) }
+        clipRect(0f, 0f, w, h) {
+            strokes.forEach {
+                if (it.tool == StrokeToolType.HIGHLIGHTER) {
+                    drawInkStroke(it, w, h, isDarkPage, zoomScale = zoomScale, usePathCache = true)
+                }
+            }
+            activeStroke?.let {
+                if (it.tool == StrokeToolType.HIGHLIGHTER) {
+                    drawInkStroke(it, w, h, isDarkPage, zoomScale = zoomScale, usePathCache = false)
+                }
+            }
 
-        strokes.forEach { if (it.tool == StrokeToolType.PEN) drawInkStroke(it, w, h, isDarkPage) }
-        activeStroke?.let { if (it.tool == StrokeToolType.PEN) drawInkStroke(it, w, h, isDarkPage) }
+            strokes.forEach {
+                if (it.tool == StrokeToolType.PEN) {
+                    drawInkStroke(it, w, h, isDarkPage, zoomScale = zoomScale, usePathCache = true)
+                }
+            }
+            activeStroke?.let {
+                if (it.tool == StrokeToolType.PEN) {
+                    drawInkStroke(it, w, h, isDarkPage, zoomScale = zoomScale, usePathCache = false)
+                }
+            }
 
-        eraserCursor?.let { center ->
-            val r = max(8f, currentEraserRadius * w)
-            val fillColor = if (currentEraserMode == EraserMode.AREA) Color(0x4540C4FF) else Color(0x45FF5252)
-            val ringColor = if (currentEraserMode == EraserMode.AREA) Color(0xFF40C4FF) else Color(0xFFFF5252)
-            drawCircle(color = fillColor, radius = r, center = center)
-            drawCircle(color = ringColor, radius = r, center = center, style = Stroke(width = 2.2f))
+            eraserCursor?.let { center ->
+                val r = max(8f, currentEraserRadius * w)
+                val fillColor = if (currentEraserMode == EraserMode.AREA) Color(0x4540C4FF) else Color(0x45FF5252)
+                val ringColor = if (currentEraserMode == EraserMode.AREA) Color(0xFF40C4FF) else Color(0xFFFF5252)
+                drawCircle(color = fillColor, radius = r, center = center)
+                drawCircle(
+                    color = ringColor,
+                    radius = r,
+                    center = center,
+                    style = Stroke(width = 2.2f / zoomScale.coerceAtLeast(0.55f))
+                )
+            }
         }
     }
 }

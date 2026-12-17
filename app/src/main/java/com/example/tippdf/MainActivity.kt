@@ -2877,43 +2877,50 @@ private fun ContinuousPdfViewer(
                 }
             }
     ) {
-        LazyColumn(
-            state = listState,
-            userScrollEnabled = allowFingerScroll,
-            horizontalAlignment = Alignment.CenterHorizontally,
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY
-                    transformOrigin = TransformOrigin(0f, 0f)
-                }
-                .onGloballyPositioned { pageLocator.contentCoords = it }
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
         ) {
-            items(controller.pageCount) { pageIndex ->
-                PdfPageItem(
-                    controller = controller,
-                    annotationState = annotationState,
-                    pageLocator = pageLocator,
-                    pageIndex = pageIndex,
-                    crossPageAxis = CrossPageAxis.VERTICAL,
-                    activeTool = activeTool,
-                    drawingConfig = drawingConfig,
-                    stylusOnly = stylusOnly,
-                    penColorArgb = penColorArgb,
-                    highlighterColorArgb = highlighterColorArgb,
-                    penWidthNorm = penWidthNorm,
-                    highlighterWidthNorm = highlighterWidthNorm,
-                    selectedOverlayId = selectedOverlayId,
-                    revealedTapeIds = revealedTapeIds,
-                    overlayCallbacks = overlayCallbacks,
-                    renderWidthPx = renderWidthPx,
-                    containerWidthDp = containerWidthDp,
-                    containerHeightDp = containerHeightDp,
-                    fitMode = fitMode,
-                    darkMode = darkMode,
-                    fillFullScreenBox = false,
-                    verticalPaddingDp = pageGapDp / 2
-                )
+            LazyColumn(
+                state = listState,
+                userScrollEnabled = allowFingerScroll,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY
+                        transformOrigin = TransformOrigin(0f, 0f)
+                    }
+                    .onGloballyPositioned { pageLocator.contentCoords = it }
+            ) {
+                items(controller.pageCount) { pageIndex ->
+                    PdfPageItem(
+                        controller = controller,
+                        annotationState = annotationState,
+                        pageLocator = pageLocator,
+                        pageIndex = pageIndex,
+                        crossPageAxis = CrossPageAxis.VERTICAL,
+                        activeTool = activeTool,
+                        drawingConfig = drawingConfig,
+                        stylusOnly = stylusOnly,
+                        penColorArgb = penColorArgb,
+                        highlighterColorArgb = highlighterColorArgb,
+                        penWidthNorm = penWidthNorm,
+                        highlighterWidthNorm = highlighterWidthNorm,
+                        selectedOverlayId = selectedOverlayId,
+                        revealedTapeIds = revealedTapeIds,
+                        overlayCallbacks = overlayCallbacks,
+                        renderWidthPx = renderWidthPx,
+                        containerWidthDp = containerWidthDp,
+                        containerHeightDp = containerHeightDp,
+                        fitMode = fitMode,
+                        darkMode = darkMode,
+                        fillFullScreenBox = false,
+                        verticalPaddingDp = pageGapDp / 2,
+                        zoomScale = scale
+                    )
+                }
             }
         }
     }
@@ -3239,71 +3246,77 @@ private fun SinglePagePdfViewer(
                 }
             }
     ) {
-        if (swipeDirection == SwipeDirection.VERTICAL) {
-            VerticalPager(
-                state = pagerState,
-                userScrollEnabled = allowFingerPager,
-                pageSpacing = 12.dp,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY
-                        transformOrigin = TransformOrigin(0f, 0f)
-                    }
-                    .onGloballyPositioned { pageLocator.contentCoords = it }
-            ) { pageIndex ->
-                PdfPageItem(
-                    controller, annotationState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
-                    penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
-                    selectedOverlayId, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
-                    FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true
-                )
-            }
-        } else {
-            HorizontalPager(
-                state = pagerState,
-                userScrollEnabled = allowFingerPager && !isVerticalDragging && !isVerticalAnimating,
-                pageSpacing = 12.dp,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY + activeVerticalOffset
-                        transformOrigin = TransformOrigin(0f, 0f)
-                    }
-                    .onGloballyPositioned { pageLocator.contentCoords = it }
-            ) { pageIndex ->
-                PdfPageItem(
-                    controller, annotationState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
-                    penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
-                    selectedOverlayId, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
-                    FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true
-                )
-            }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        ) {
+            if (swipeDirection == SwipeDirection.VERTICAL) {
+                VerticalPager(
+                    state = pagerState,
+                    userScrollEnabled = allowFingerPager,
+                    pageSpacing = 12.dp,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY
+                            transformOrigin = TransformOrigin(0f, 0f)
+                        }
+                        .onGloballyPositioned { pageLocator.contentCoords = it }
+                ) { pageIndex ->
+                    PdfPageItem(
+                        controller, annotationState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
+                        penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
+                        selectedOverlayId, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
+                        FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true, zoomScale = scale
+                    )
+                }
+            } else {
+                HorizontalPager(
+                    state = pagerState,
+                    userScrollEnabled = allowFingerPager && !isVerticalDragging && !isVerticalAnimating,
+                    pageSpacing = 12.dp,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY + activeVerticalOffset
+                            transformOrigin = TransformOrigin(0f, 0f)
+                        }
+                        .onGloballyPositioned { pageLocator.contentCoords = it }
+                ) { pageIndex ->
+                    PdfPageItem(
+                        controller, annotationState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
+                        penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
+                        selectedOverlayId, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
+                        FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true, zoomScale = scale
+                    )
+                }
 
-            if (swipeDirection == SwipeDirection.BOTH && (isVerticalDragging || isVerticalAnimating) && activeVerticalOffset != 0f) {
-                val incomingPage = if (activeVerticalOffset < 0f) verticalBasePage + 1 else verticalBasePage - 1
-                if (incomingPage in 0 until controller.pageCount) {
-                    val incomingOffsetY = if (activeVerticalOffset < 0f) activeVerticalOffset + pageStridePx else activeVerticalOffset - pageStridePx
-                    Box(modifier = Modifier.fillMaxSize().graphicsLayer { translationY = incomingOffsetY }) {
-                        PdfPageItem(
-                            controller, annotationState, null, incomingPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
-                            penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
-                            null, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
-                            FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true
-                        )
+                if (swipeDirection == SwipeDirection.BOTH && (isVerticalDragging || isVerticalAnimating) && activeVerticalOffset != 0f) {
+                    val incomingPage = if (activeVerticalOffset < 0f) verticalBasePage + 1 else verticalBasePage - 1
+                    if (incomingPage in 0 until controller.pageCount) {
+                        val incomingOffsetY = if (activeVerticalOffset < 0f) activeVerticalOffset + pageStridePx else activeVerticalOffset - pageStridePx
+                        Box(modifier = Modifier.fillMaxSize().graphicsLayer { translationY = incomingOffsetY }) {
+                            PdfPageItem(
+                                controller, annotationState, null, incomingPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
+                                penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
+                                null, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
+                                FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true, zoomScale = 1f
+                            )
+                        }
                     }
                 }
-            }
 
-            val handoffPage = verticalHandoffPage
-            if (handoffPage != null && handoffPage in 0 until controller.pageCount) {
-                Box(modifier = Modifier.fillMaxSize().background(backgroundColor)) {
-                    PdfPageItem(
-                        controller, annotationState, null, handoffPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
-                        penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
-                        null, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
-                        FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true
-                    )
+                val handoffPage = verticalHandoffPage
+                if (handoffPage != null && handoffPage in 0 until controller.pageCount) {
+                    Box(modifier = Modifier.fillMaxSize().background(backgroundColor)) {
+                        PdfPageItem(
+                            controller, annotationState, null, handoffPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
+                            penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
+                            null, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
+                            FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true, zoomScale = 1f
+                        )
+                    }
                 }
             }
         }
@@ -3333,7 +3346,8 @@ private fun PdfPageItem(
     fitMode: FitMode,
     darkMode: DarkMode,
     fillFullScreenBox: Boolean,
-    verticalPaddingDp: Dp = 6.dp
+    verticalPaddingDp: Dp = 6.dp,
+    zoomScale: Float = 1f
 ) {
     val preserveImagesDark = darkMode == DarkMode.ANATOMY_PRESERVE
     var bitmap by remember(controller, pageIndex, preserveImagesDark) {
@@ -3394,7 +3408,6 @@ private fun PdfPageItem(
                         pageLocator.pageAspects[pageIndex] = aspectRatio
                     }
                 }
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 .background(if (darkMode != DarkMode.LIGHT) Color(0xFF141414) else Color.White),
             contentAlignment = Alignment.Center
         ) {
@@ -3453,6 +3466,7 @@ private fun PdfPageItem(
                                         sessionId = sessionId
                                     )
                                 },
+                                zoomScale = zoomScale,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
