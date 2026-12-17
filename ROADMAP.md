@@ -3,7 +3,7 @@
 ## Faz 1 — Hızlı Kazanımlar ve Düşük Risk
 - [x] Dış uygulamalardan PDF "Birlikte Aç" desteği (`ACTION_VIEW` intent-filter + geçici URI izin yönetimi)
 - [x] Dikey telefon ekranı panel düzeni (`PdfReaderScreen` üst çubuk sadeleştirme / taşma menüsü ve `HomeLibraryScreen` dar ekran uyumu)
-- [ ] Sonsuz Not Defteri uzaklaştırma (zoom-out, ~0.55f–0.65f alt sınır)
+- [x] Sonsuz Not Defteri uzaklaştırma (zoom-out, ~0.55f–0.65f alt sınır)
 
 ## Faz 2 — Ergonomi ve Girdi Desteği
 - [ ] Çizim modunda gizlenebilir üst araç paneli (Android bildirim çubuğuyla çakışmayan alt tutamaç + köşe kulakçığı)

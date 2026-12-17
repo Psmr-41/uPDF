@@ -87,6 +87,8 @@ import kotlin.math.sin
 
 private val NOTEBOOK_HANDLE_PAD_DP = 48.dp
 private val NOTEBOOK_KNOB_GAP_DP = 24.dp
+private const val MIN_NOTEBOOK_SCALE = 0.55f
+private const val MAX_NOTEBOOK_SCALE = 5f
 
 // =========================================================================
 // 1. Sonsuz Not Defteri Veri Modeli ve Kalıcı Depolama
@@ -901,6 +903,13 @@ fun InfiniteNotebookScreen(
     }
     val dynamicMaxScrollY = max(maxContentY, scrollYNorm) + 2.4f
 
+    fun clampOffsetX(rawX: Float, targetScale: Float, vpW: Float): Float =
+        if (targetScale > 1.001f) {
+            rawX.coerceIn(-vpW * (targetScale - 1f), 0f)
+        } else {
+            (vpW * (1f - targetScale) * 0.5f).coerceAtLeast(0f)
+        }
+
     fun currentViewCenterNorm(): Pair<Float, Float> {
         val sw = viewportWState.coerceAtLeast(1f)
         val cx = (((viewportWState * 0.5f) - offsetX) / (sw * scale)).coerceIn(0.08f, 0.92f)
@@ -976,10 +985,11 @@ fun InfiniteNotebookScreen(
         persistNow()
     }
 
+    val workspaceBg = if (isDarkPaper) Color(0xFF0E0F14) else Color(0xFF1E2028)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(meta.paperTheme.bgArgb))
+            .background(workspaceBg)
     ) {
         BoxWithConstraints(
             modifier = Modifier
@@ -996,6 +1006,7 @@ fun InfiniteNotebookScreen(
             LaunchedEffect(viewportW, viewportH) {
                 viewportWState = viewportW
                 viewportHState = viewportH
+                offsetX = clampOffsetX(offsetX, scale, viewportW)
             }
 
             Box(
@@ -1053,14 +1064,14 @@ fun InfiniteNotebookScreen(
                                         val oldCentroid = ev.calculateCentroid(useCurrent = false)
                                         if (oldCentroid != Offset.Unspecified) {
                                             val oldS = currentScale
-                                            val newS = (oldS * zoomChange).coerceIn(1f, 5f)
+                                            val newS = (oldS * zoomChange).coerceIn(MIN_NOTEBOOK_SCALE, MAX_NOTEBOOK_SCALE)
                                             val ratio = newS / oldS
                                             val rawX = currentOffsetX * ratio + oldCentroid.x * (1f - ratio) + panChange.x
                                             val worldAnchorY = currentScrollYNorm + oldCentroid.y / (sheetW * oldS)
                                             val newScrollY = worldAnchorY - (oldCentroid.y + panChange.y) / (sheetW * newS)
 
                                             scale = newS
-                                            offsetX = if (newS > 1.001f) rawX.coerceIn(-viewportW * (newS - 1f), 0f) else 0f
+                                            offsetX = clampOffsetX(rawX, newS, viewportW)
                                             scrollYNorm = newScrollY.coerceIn(0f, currentMaxScroll)
                                         }
                                     }
@@ -1102,9 +1113,13 @@ fun InfiniteNotebookScreen(
                         }
                     }
             ) {
+                val paperLocalH = (viewportH / scale.coerceAtMost(1f)).coerceAtLeast(viewportH)
+                val paperLocalHDp = with(density) { paperLocalH.toDp() }
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .fillMaxWidth()
+                        .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                        .height(paperLocalHDp)
                         .graphicsLayer {
                             compositingStrategy = CompositingStrategy.Offscreen
                             scaleX = scale
@@ -1112,6 +1127,7 @@ fun InfiniteNotebookScreen(
                             translationX = offsetX
                             transformOrigin = TransformOrigin(0f, 0f)
                         }
+                        .background(Color(meta.paperTheme.bgArgb))
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         drawInfinitePaperBackground(
@@ -1119,7 +1135,8 @@ fun InfiniteNotebookScreen(
                             scrollYPx = scrollYPx,
                             viewportH = viewportH / scale,
                             template = meta.template,
-                            paperTheme = meta.paperTheme
+                            paperTheme = meta.paperTheme,
+                            showSideEdges = scale < 0.999f
                         )
                     }
 
@@ -1304,7 +1321,8 @@ fun InfiniteNotebookScreen(
                                                                     if (added) {
                                                                         activeStroke = InkStroke(strokeId, strokeType, pStyle, colorArgb, widthNorm, pts.toList())
                                                                     }
-                                                                    if ((ch.position - holdAnchor).getDistance() >= 4.5f) {
+                                                                    val holdSlop = 4.5f / currentScale.coerceAtMost(1f)
+                                                                    if ((ch.position - holdAnchor).getDistance() >= holdSlop) {
                                                                         holdAnchor = ch.position
                                                                         scheduleSnap()
                                                                     }
@@ -1353,7 +1371,7 @@ fun InfiniteNotebookScreen(
                                         val fill = if (drawingConfig.eraserMode == EraserMode.AREA) Color(0x4540C4FF) else Color(0x45FF5252)
                                         val ring = if (drawingConfig.eraserMode == EraserMode.AREA) Color(0xFF40C4FF) else Color(0xFFFF5252)
                                         drawCircle(color = fill, radius = r, center = center)
-                                        drawCircle(color = ring, radius = r, center = center, style = Stroke(width = 2.2f))
+                                        drawCircle(color = ring, radius = r, center = center, style = Stroke(width = 2.2f / scale.coerceAtMost(1f)))
                                     }
                                 }
                             }
@@ -1470,13 +1488,19 @@ fun InfiniteNotebookScreen(
                 .navigationBarsPadding()
                 .padding(14.dp)
         ) {
-            if (scale > 1.05f) {
+            if (scale > 1.05f || scale < 0.95f) {
                 Surface(
                     color = Color.Black.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.clip(RoundedCornerShape(14.dp)).clickable { scale = 1f; offsetX = 0f }
                 ) {
-                    Text("%100", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                    Text(
+                        text = "%${(scale * 100f).roundToInt()}",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
                 }
             }
             val approxPage = (scrollYNorm / 1.34f).toInt() + 1
@@ -1627,7 +1651,8 @@ private fun DrawScope.drawInfinitePaperBackground(
     scrollYPx: Float,
     viewportH: Float,
     template: NotebookTemplate,
-    paperTheme: NotebookPaperTheme
+    paperTheme: NotebookPaperTheme,
+    showSideEdges: Boolean = false
 ) {
     val lineColor = Color(paperTheme.lineArgb)
     val accentColor = Color(paperTheme.accentArgb)
@@ -1689,6 +1714,16 @@ private fun DrawScope.drawInfinitePaperBackground(
             )
         }
         pageIdx++
+    }
+
+    if (showSideEdges) {
+        val edgeColor = if (paperTheme == NotebookPaperTheme.DARK) {
+            Color.White.copy(alpha = 0.14f)
+        } else {
+            Color.Black.copy(alpha = 0.14f)
+        }
+        drawLine(edgeColor, Offset(0.75f, 0f), Offset(0.75f, viewportH), 1.5f)
+        drawLine(edgeColor, Offset(sheetW - 0.75f, 0f), Offset(sheetW - 0.75f, viewportH), 1.5f)
     }
 }
 
