@@ -1665,17 +1665,22 @@ private fun PdfReaderScreen(
         }
         pendingImageAnchor = null
         if (uri != null && anchor != null) {
-            val pageAspect = anchor.pageAspect.coerceIn(0.45f, 2.2f)
+            val pageAspect = anchor.pageAspect.coerceIn(0.15f, 6.0f)
             val scaleAtPick = anchor.scaleAtCapture.coerceAtLeast(1f)
             scope.launch {
                 val imported = OverlayImageStore.importImage(context, uri) ?: return@launch
                 val (filePath, imgAspect) = imported
-                var wNorm = (0.42f / scaleAtPick).coerceIn(0.12f, 0.46f)
-                var hNorm = (wNorm * pageAspect / imgAspect).coerceIn(0.06f, 0.70f)
-                if (hNorm > 0.62f) {
-                    hNorm = 0.62f
-                    wNorm = (hNorm * imgAspect / pageAspect).coerceIn(0.10f, 0.85f)
-                }
+                val desiredW = (0.42f / scaleAtPick).coerceIn(0.12f, 0.46f)
+                val (pw, ph) = computeProportionalImageSize(
+                    desiredWidthPx = desiredW * pageAspect,
+                    aspectRatio = imgAspect,
+                    minWidthPx = 0.08f * pageAspect,
+                    minHeightPx = 0.06f,
+                    maxWidthPx = 0.85f * pageAspect,
+                    maxHeightPx = 0.68f
+                )
+                val wNorm = pw / pageAspect
+                val hNorm = ph
                 val item = ImageNoteItem(
                     id = nextUniqueId(),
                     xNorm = (anchor.xNorm - wNorm * 0.5f).coerceIn(0.01f, (1f - wNorm).coerceAtLeast(0.01f)),
@@ -1692,10 +1697,10 @@ private fun PdfReaderScreen(
 
     LaunchedEffect(activeTool) {
         selectedOverlayId = null
-        OverlayGestureState.selectedItemBoundsInRoot = null
+        OverlayGestureState.clearSelectionBounds()
     }
     DisposableEffect(Unit) {
-        onDispose { OverlayGestureState.selectedItemBoundsInRoot = null }
+        onDispose { OverlayGestureState.clearSelectionBounds() }
     }
 
     BackHandler(enabled = showPageGrid || activeTool != DrawingTool.NONE) {
@@ -1754,10 +1759,12 @@ private fun PdfReaderScreen(
                 cropEditRequest = pIdx to img
             },
             onDuplicateImage = { pIdx, img ->
+                val (loX, hiX) = computeLooseImageAxisBounds(img.widthNorm, 1f, minVisibleDpPx = 0.06f)
+                val (loY, hiY) = computeLooseImageAxisBounds(img.heightNorm, 1f, minVisibleDpPx = 0.06f)
                 val copy = img.copy(
                     id = nextUniqueId(),
-                    xNorm = (img.xNorm + 0.04f).coerceIn(0f, (1f - img.widthNorm).coerceAtLeast(0f)),
-                    yNorm = (img.yNorm + 0.04f).coerceIn(0f, (1f - img.heightNorm).coerceAtLeast(0f))
+                    xNorm = (img.xNorm + 0.04f).coerceIn(loX, hiX),
+                    yNorm = (img.yNorm + 0.04f).coerceIn(loY, hiY)
                 )
                 annotationState.addImageNote(pIdx, copy)
                 selectedOverlayId = copy.id
@@ -2773,7 +2780,7 @@ private fun ContinuousPdfViewer(
                                 val selBounds = OverlayGestureState.selectedItemBoundsInRoot
                                 val vc = viewerCoords
                                 if (selBounds != null && vc != null &&
-                                    touchChanges.any { selBounds.inflate(36f).contains(vc.localToRoot(it.position)) }
+                                    touchChanges.any { selBounds.inflate(44f).contains(vc.localToRoot(it.position)) }
                                 ) {
                                     overlayOwnsMultiTouch = true
                                 }
@@ -3093,7 +3100,7 @@ private fun SinglePagePdfViewer(
                                 val selBounds = OverlayGestureState.selectedItemBoundsInRoot
                                 val vc = viewerCoords
                                 if (selBounds != null && vc != null &&
-                                    touchChanges.any { selBounds.inflate(36f).contains(vc.localToRoot(it.position)) }
+                                    touchChanges.any { selBounds.inflate(44f).contains(vc.localToRoot(it.position)) }
                                 ) {
                                     overlayOwnsMultiTouch = true
                                 }

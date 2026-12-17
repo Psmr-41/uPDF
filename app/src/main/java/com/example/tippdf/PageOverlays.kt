@@ -46,6 +46,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -55,6 +56,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -76,7 +78,22 @@ import kotlin.math.sin
 
 object OverlayGestureState {
     @Volatile
+    var selectedItemId: Long? = null
+
+    @Volatile
     var selectedItemBoundsInRoot: Rect? = null
+
+    fun updateSelectionBounds(itemId: Long, bounds: Rect) {
+        selectedItemId = itemId
+        selectedItemBoundsInRoot = bounds
+    }
+
+    fun clearSelectionBounds(itemId: Long? = null) {
+        if (itemId == null || selectedItemId == itemId) {
+            selectedItemId = null
+            selectedItemBoundsInRoot = null
+        }
+    }
 }
 
 enum class CrossPageAxis {
@@ -361,6 +378,129 @@ private data class MagneticEdgePull(
     val progress: Float
 )
 
+internal data class ImageRectPx(
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float
+)
+
+internal data class ImageLiveTransform(
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    val rotationDeg: Float
+)
+
+internal enum class ImageResizeCorner(val sx: Float, val sy: Float) {
+    TOP_LEFT(-1f, -1f),
+    TOP_RIGHT(+1f, -1f),
+    BOTTOM_LEFT(-1f, +1f),
+    BOTTOM_RIGHT(+1f, +1f)
+}
+
+internal fun Modifier.unboundedExactSize(widthPx: Float, heightPx: Float): Modifier =
+    this.layout { measurable, _ ->
+        val w = widthPx.roundToInt().coerceAtLeast(1)
+        val h = heightPx.roundToInt().coerceAtLeast(1)
+        val placeable = measurable.measure(Constraints.fixed(w, h))
+        layout(w, h) {
+            placeable.place(0, 0)
+        }
+    }
+
+internal fun resolveImageAspectRatio(
+    bitmap: Bitmap?,
+    item: ImageNoteItem,
+    refW: Float,
+    refH: Float
+): Float {
+    if (bitmap != null && bitmap.width > 0 && bitmap.height > 0) {
+        return (bitmap.width.toFloat() / bitmap.height.toFloat()).coerceIn(0.05f, 20f)
+    }
+    val baseW = item.widthNorm * refW
+    val baseH = item.heightNorm * refH
+    return if (baseW > 1f && baseH > 1f) (baseW / baseH).coerceIn(0.05f, 20f) else 1f
+}
+
+internal fun computeProportionalImageSize(
+    desiredWidthPx: Float,
+    aspectRatio: Float,
+    minWidthPx: Float,
+    minHeightPx: Float,
+    maxWidthPx: Float,
+    maxHeightPx: Float
+): Pair<Float, Float> {
+    val safeAspect = aspectRatio.coerceIn(0.05f, 20f)
+    val maxWByLimits = minOf(maxWidthPx, maxHeightPx * safeAspect).coerceAtLeast(1e-4f)
+    val minWByLimits = maxOf(minWidthPx, minHeightPx * safeAspect)
+    val effectiveMinW = minOf(minWByLimits, maxWByLimits)
+    val clampedW = desiredWidthPx.coerceIn(effectiveMinW, maxWByLimits)
+    val clampedH = clampedW / safeAspect
+    return clampedW to clampedH
+}
+
+internal fun computeLooseImageAxisBounds(
+    itemSizePx: Float,
+    containerSizePx: Float,
+    minVisibleRatio: Float = 0.16f,
+    minVisibleDpPx: Float = 36f
+): Pair<Float, Float> {
+    val minVisible = minOf(
+        itemSizePx,
+        maxOf(
+            minOf(itemSizePx * 0.25f, containerSizePx * minVisibleRatio),
+            minOf(itemSizePx * 0.5f, minVisibleDpPx)
+        )
+    ).coerceAtLeast(1f)
+    val minPos = -(itemSizePx - minVisible)
+    val maxPos = containerSizePx - minVisible
+    return if (minPos <= maxPos) minPos to maxPos else maxPos to minPos
+}
+
+internal fun computeCornerResizeRect(
+    startRect: ImageRectPx,
+    rotationDeg: Float,
+    corner: ImageResizeCorner,
+    draggedCornerPos: Offset,
+    aspectRatio: Float,
+    minWidthPx: Float,
+    minHeightPx: Float,
+    maxWidthPx: Float,
+    maxHeightPx: Float
+): ImageRectPx {
+    val startCenter = Offset(startRect.x + startRect.width * 0.5f, startRect.y + startRect.height * 0.5f)
+    val anchorLocal = Offset(-corner.sx * startRect.width * 0.5f, -corner.sy * startRect.height * 0.5f)
+    val anchorPos = startCenter + rotateLocalDeltaToParent(anchorLocal, rotationDeg)
+
+    val vecLocal = rotateParentDeltaToLocal(draggedCornerPos - anchorPos, rotationDeg)
+    val projW = vecLocal.x * corner.sx
+    val projH = vecLocal.y * corner.sy
+
+    val safeAspect = aspectRatio.coerceIn(0.05f, 20f)
+    val diagScale = (projW * safeAspect + projH) / (safeAspect * safeAspect + 1f)
+    val desiredW = diagScale * safeAspect
+
+    val (newW, newH) = computeProportionalImageSize(
+        desiredWidthPx = desiredW,
+        aspectRatio = safeAspect,
+        minWidthPx = minWidthPx,
+        minHeightPx = minHeightPx,
+        maxWidthPx = maxWidthPx,
+        maxHeightPx = maxHeightPx
+    )
+
+    val newCenterOffsetLocal = Offset(corner.sx * newW * 0.5f, corner.sy * newH * 0.5f)
+    val newCenterPos = anchorPos + rotateLocalDeltaToParent(newCenterOffsetLocal, rotationDeg)
+    return ImageRectPx(
+        x = newCenterPos.x - newW * 0.5f,
+        y = newCenterPos.y - newH * 0.5f,
+        width = newW,
+        height = newH
+    )
+}
+
 private const val MAGNETIC_RELEASE_THRESHOLD = 0.72f
 private val HANDLE_PAD_DP = 48.dp
 private val ROTATE_KNOB_GAP_DP = 24.dp
@@ -385,7 +525,10 @@ fun PageImageOverlayLayer(
     modifier: Modifier = Modifier
 ) {
     if (imageNotes.isEmpty()) return
-    BoxWithConstraints(modifier = modifier) {
+    var pageCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    BoxWithConstraints(
+        modifier = modifier.onGloballyPositioned { pageCoords = it }
+    ) {
         val density = LocalDensity.current
         val pageW = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
         val pageH = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
@@ -399,6 +542,7 @@ fun PageImageOverlayLayer(
                     crossPageAxis = crossPageAxis,
                     pageW = pageW,
                     pageH = pageH,
+                    pageCoordsProvider = { pageCoords },
                     editable = editable,
                     selected = editable && selectedItemId == img.id,
                     onSelect = { onSelectItem(img.id) },
@@ -529,6 +673,21 @@ fun PageTapeOverlayLayer(
 // =========================================================================
 // Görsel Kutusu
 // =========================================================================
+private data class PinchGestureRef(
+    val span: Float,
+    val angleRad: Double,
+    val mid: Offset,
+    val state: ImageLiveTransform
+)
+
+private data class CornerResizeSession(
+    val startRect: ImageRectPx,
+    val rotationDeg: Float,
+    val corner: ImageResizeCorner,
+    val grabOffset: Offset,
+    val aspect: Float
+)
+
 @Composable
 private fun OverlayImageBox(
     item: ImageNoteItem,
@@ -537,6 +696,7 @@ private fun OverlayImageBox(
     crossPageAxis: CrossPageAxis,
     pageW: Float,
     pageH: Float,
+    pageCoordsProvider: () -> LayoutCoordinates?,
     editable: Boolean,
     selected: Boolean,
     onSelect: () -> Unit,
@@ -551,6 +711,12 @@ private fun OverlayImageBox(
     val padPx = with(density) { HANDLE_PAD_DP.toPx() }
     val knobGapPx = with(density) { ROTATE_KNOB_GAP_DP.toPx() }
     val magThresholdPx = with(density) { 68.dp.toPx() }
+    val minVisiblePx = with(density) { 36.dp.toPx() }
+
+    val minW = pageW * 0.08f
+    val minH = pageH * 0.05f
+    val maxW = pageW * 2.0f
+    val maxH = pageH * 2.0f
 
     var bitmap by remember(item.filePath, item.cropLeft, item.cropTop, item.cropRight, item.cropBottom) {
         mutableStateOf<Bitmap?>(null)
@@ -559,45 +725,73 @@ private fun OverlayImageBox(
         bitmap = withContext(Dispatchers.IO) { loadCroppedOverlayBitmap(item) }
     }
 
-    val latestItem by rememberUpdatedState(item)
-    val latestOnUpdate by rememberUpdatedState(onUpdate)
-    val latestOnMove by rememberUpdatedState(onMoveToPage)
-    val latestAxis by rememberUpdatedState(crossPageAxis)
+    val aspect = resolveImageAspectRatio(bitmap, item, pageW, pageH)
+    val savedW = (item.widthNorm * pageW).coerceAtLeast(1f)
+    val savedH = (item.heightNorm * pageH).coerceAtLeast(1f)
+    val (baseW, baseH) = computeProportionalImageSize(savedW, aspect, minW, minH, maxW, maxH)
+    val baseX = item.xNorm * pageW + (savedW - baseW) * 0.5f
+    val baseY = item.yNorm * pageH + (savedH - baseH) * 0.5f
+    val baseTransform = ImageLiveTransform(
+        x = baseX,
+        y = baseY,
+        width = baseW,
+        height = baseH,
+        rotationDeg = normalizeAngleDeg(item.rotationDeg)
+    )
 
-    var dragDx by remember(item.id) { mutableFloatStateOf(0f) }
-    var dragDy by remember(item.id) { mutableFloatStateOf(0f) }
-    var scaleMul by remember(item.id) { mutableFloatStateOf(1f) }
-    var rotDelta by remember(item.id) { mutableFloatStateOf(0f) }
+    var liveTransform by remember(item.id) { mutableStateOf<ImageLiveTransform?>(null) }
     var magneticPull by remember(item.id) { mutableStateOf<MagneticEdgePull?>(null) }
     var contentCenterRoot by remember(item.id) { mutableStateOf(Offset.Zero) }
+    var bodyCoords by remember(item.id) { mutableStateOf<LayoutCoordinates?>(null) }
     var wasSnapped by remember(item.id) { mutableStateOf(false) }
+    var activeCornerSession by remember(item.id) { mutableStateOf<CornerResizeSession?>(null) }
 
-    val baseW = item.widthNorm * pageW
-    val baseH = item.heightNorm * pageH
-    val aspect = if (baseH > 1f) baseW / baseH else 1f
-    val liveW = (baseW * scaleMul).coerceIn(pageW * 0.08f, pageW * 0.96f)
-    val liveH = (liveW / aspect).coerceIn(pageH * 0.05f, pageH * 0.96f)
-
-    val rawX = item.xNorm * pageW + dragDx - (liveW - baseW) * 0.5f
-    val rawY = item.yNorm * pageH + dragDy - (liveH - baseH) * 0.5f
+    val activeTransform = liveTransform ?: baseTransform
+    val liveW = activeTransform.width
+    val liveH = activeTransform.height
+    val (minX, maxX) = computeLooseImageAxisBounds(liveW, pageW, minVisibleDpPx = minVisiblePx)
+    val (minY, maxY) = computeLooseImageAxisBounds(liveH, pageH, minVisibleDpPx = minVisiblePx)
 
     val canPrev = onMoveToPage != null && pageIndex > 0
     val canNext = onMoveToPage != null && pageIndex < pageCount - 1
 
     val liveX = when {
-        crossPageAxis == CrossPageAxis.HORIZONTAL && canPrev && rawX < 0f -> (rawX * 0.24f).coerceAtLeast(-22f)
-        crossPageAxis == CrossPageAxis.HORIZONTAL && canNext && rawX + liveW > pageW ->
-            (pageW - liveW) + ((rawX + liveW - pageW) * 0.24f).coerceAtMost(22f)
-        else -> rawX.coerceIn(0f, (pageW - liveW).coerceAtLeast(0f))
+        crossPageAxis == CrossPageAxis.HORIZONTAL && canPrev && activeTransform.x < minX ->
+            minX + ((activeTransform.x - minX) * 0.24f).coerceAtLeast(-22f)
+        crossPageAxis == CrossPageAxis.HORIZONTAL && canNext && activeTransform.x > maxX ->
+            maxX + ((activeTransform.x - maxX) * 0.24f).coerceAtMost(22f)
+        else -> activeTransform.x.coerceIn(minX, maxX)
     }
     val liveY = when {
-        crossPageAxis == CrossPageAxis.VERTICAL && canPrev && rawY < 0f -> (rawY * 0.24f).coerceAtLeast(-22f)
-        crossPageAxis == CrossPageAxis.VERTICAL && canNext && rawY + liveH > pageH ->
-            (pageH - liveH) + ((rawY + liveH - pageH) * 0.24f).coerceAtMost(22f)
-        else -> rawY.coerceIn(0f, (pageH - liveH).coerceAtLeast(0f))
+        crossPageAxis == CrossPageAxis.VERTICAL && canPrev && activeTransform.y < minY ->
+            minY + ((activeTransform.y - minY) * 0.24f).coerceAtLeast(-22f)
+        crossPageAxis == CrossPageAxis.VERTICAL && canNext && activeTransform.y > maxY ->
+            maxY + ((activeTransform.y - maxY) * 0.24f).coerceAtMost(22f)
+        else -> activeTransform.y.coerceIn(minY, maxY)
     }
-    val liveRot = normalizeAngleDeg(item.rotationDeg + rotDelta)
-    val latestLiveRot by rememberUpdatedState(liveRot)
+    val liveRot = normalizeAngleDeg(activeTransform.rotationDeg)
+
+    val latestItem by rememberUpdatedState(item)
+    val latestOnUpdate by rememberUpdatedState(onUpdate)
+    val latestOnMove by rememberUpdatedState(onMoveToPage)
+    val latestAxis by rememberUpdatedState(crossPageAxis)
+    val latestAspect by rememberUpdatedState(aspect)
+    val latestBaseTransform by rememberUpdatedState(baseTransform)
+    val latestPageCoordsProvider by rememberUpdatedState(pageCoordsProvider)
+
+    fun toPagePos(localPos: Offset): Offset? {
+        val pageC = latestPageCoordsProvider()
+        val bodyC = bodyCoords
+        if (pageC != null && bodyC != null && pageC.isAttached && bodyC.isAttached) {
+            return pageC.localPositionOf(bodyC, localPos)
+        }
+        return null
+    }
+
+    fun toRootPos(localPos: Offset): Offset? {
+        val bodyC = bodyCoords
+        return if (bodyC != null && bodyC.isAttached) bodyC.localToRoot(localPos) else null
+    }
 
     val rad = Math.toRadians(liveRot.toDouble())
     val cosR = cos(rad).toFloat()
@@ -610,7 +804,7 @@ private fun OverlayImageBox(
     val centerY = liveY + liveH * 0.5f
 
     DisposableEffect(selected, item.id) {
-        onDispose { if (selected) OverlayGestureState.selectedItemBoundsInRoot = null }
+        onDispose { if (selected) OverlayGestureState.clearSelectionBounds(item.id) }
     }
 
     val bodyGestureMod = if (editable) {
@@ -620,11 +814,16 @@ private fun OverlayImageBox(
                 firstDown.consume()
                 onSelect()
 
+                val startBase = latestBaseTransform
+                val downRoot = toRootPos(firstDown.position) ?: firstDown.position
+                val slop = viewConfiguration.touchSlop
+
                 var moved = false
                 var usedMulti = false
                 var readyTicked = false
-                val startPos = firstDown.position
-                val slop = viewConfiguration.touchSlop
+                var singleAnchorPage: Offset? = null
+                var pinchRef: PinchGestureRef? = null
+                var current = startBase
 
                 do {
                     val ev = awaitPointerEvent()
@@ -632,50 +831,102 @@ private fun OverlayImageBox(
                     val countChanged = ev.changes.any { it.pressed != it.previousPressed }
 
                     if (pressed.size >= 2) {
-                        usedMulti = true; moved = true; magneticPull = null; readyTicked = false
-                        if (!countChanged) {
-                            val z = ev.calculateZoom()
-                            val r = ev.calculateRotation()
-                            val pParent = rotateLocalDeltaToParent(ev.calculatePan(), latestLiveRot)
-                            scaleMul = (scaleMul * z).coerceIn(0.22f, 4.5f)
-                            rotDelta += r
-                            dragDx += pParent.x
-                            dragDy += pParent.y
+                        usedMulti = true
+                        moved = true
+                        magneticPull = null
+                        readyTicked = false
+
+                        val p0 = toPagePos(pressed[0].position)
+                        val p1 = toPagePos(pressed[1].position)
+                        if (p0 != null && p1 != null) {
+                            val span = hypot(p1.x - p0.x, p1.y - p0.y)
+                            val angle = atan2((p1.y - p0.y).toDouble(), (p1.x - p0.x).toDouble())
+                            val mid = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
+                            if (pinchRef == null || countChanged) {
+                                pinchRef = PinchGestureRef(
+                                    span = span.coerceAtLeast(16f),
+                                    angleRad = angle,
+                                    mid = mid,
+                                    state = current
+                                )
+                            } else {
+                                val ref = pinchRef!!
+                                val zoomFactor = (span / ref.span).coerceIn(0.1f, 10f)
+                                val angleDeltaDeg = Math.toDegrees(angle - ref.angleRad).toFloat()
+                                val panDelta = mid - ref.mid
+                                val (nw, nh) = computeProportionalImageSize(
+                                    desiredWidthPx = ref.state.width * zoomFactor,
+                                    aspectRatio = latestAspect,
+                                    minWidthPx = minW,
+                                    minHeightPx = minH,
+                                    maxWidthPx = maxW,
+                                    maxHeightPx = maxH
+                                )
+                                val refCx = ref.state.x + ref.state.width * 0.5f
+                                val refCy = ref.state.y + ref.state.height * 0.5f
+                                val (loX, hiX) = computeLooseImageAxisBounds(nw, pageW, minVisibleDpPx = minVisiblePx)
+                                val (loY, hiY) = computeLooseImageAxisBounds(nh, pageH, minVisibleDpPx = minVisiblePx)
+                                val nx = (refCx + panDelta.x - nw * 0.5f).coerceIn(loX, hiX)
+                                val ny = (refCy + panDelta.y - nh * 0.5f).coerceIn(loY, hiY)
+                                current = ImageLiveTransform(
+                                    x = nx,
+                                    y = ny,
+                                    width = nw,
+                                    height = nh,
+                                    rotationDeg = normalizeAngleDeg(ref.state.rotationDeg + angleDeltaDeg)
+                                )
+                                liveTransform = current
+                            }
                         }
                         ev.changes.forEach { it.consume() }
                     } else if (pressed.size == 1 && !usedMulti) {
                         val ch = pressed[0]
-                        if (!moved && (ch.position - startPos).getDistance() > slop) moved = true
+                        val curRoot = toRootPos(ch.position) ?: ch.position
+                        if (!moved && (curRoot - downRoot).getDistance() > slop) {
+                            moved = true
+                            singleAnchorPage = toPagePos(ch.position)
+                        }
                         if (!countChanged && moved) {
-                            val dParent = rotateLocalDeltaToParent(ch.position - ch.previousPosition, latestLiveRot)
-                            dragDx += dParent.x
-                            dragDy += dParent.y
+                            val curPage = toPagePos(ch.position)
+                            val anchor = singleAnchorPage ?: curPage.also { singleAnchorPage = it }
+                            if (curPage != null && anchor != null) {
+                                val delta = curPage - anchor
+                                val rawX = startBase.x + delta.x
+                                val rawY = startBase.y + delta.y
+                                val pull = computeImageMagneticPull(
+                                    axis = latestAxis,
+                                    rawX = rawX,
+                                    rawY = rawY,
+                                    itemW = startBase.width,
+                                    itemH = startBase.height,
+                                    pageW = pageW,
+                                    pageH = pageH,
+                                    canPrev = latestOnMove != null && pageIndex > 0,
+                                    canNext = latestOnMove != null && pageIndex < pageCount - 1,
+                                    thresholdPx = magThresholdPx
+                                )
+                                magneticPull = pull
+                                val isReady = pull != null && pull.progress >= MAGNETIC_RELEASE_THRESHOLD
+                                if (isReady && !readyTicked) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                readyTicked = isReady
 
-                            val cur = latestItem
-                            val cw = (cur.widthNorm * pageW * scaleMul).coerceIn(pageW * 0.08f, pageW * 0.96f)
-                            val aspNow = if (cur.heightNorm * pageH > 1f) (cur.widthNorm * pageW) / (cur.heightNorm * pageH) else 1f
-                            val chH = (cw / aspNow).coerceIn(pageH * 0.05f, pageH * 0.96f)
-                            val rx = cur.xNorm * pageW + dragDx
-                            val ry = cur.yNorm * pageH + dragDy
+                                val (loX, hiX) = computeLooseImageAxisBounds(startBase.width, pageW, minVisibleDpPx = minVisiblePx)
+                                val (loY, hiY) = computeLooseImageAxisBounds(startBase.height, pageH, minVisibleDpPx = minVisiblePx)
+                                val allowOverX = latestAxis == CrossPageAxis.HORIZONTAL &&
+                                        ((latestOnMove != null && pageIndex > 0 && rawX < loX) ||
+                                                (latestOnMove != null && pageIndex < pageCount - 1 && rawX > hiX))
+                                val allowOverY = latestAxis == CrossPageAxis.VERTICAL &&
+                                        ((latestOnMove != null && pageIndex > 0 && rawY < loY) ||
+                                                (latestOnMove != null && pageIndex < pageCount - 1 && rawY > hiY))
 
-                            val pull = computeMagneticPull(
-                                axis = latestAxis,
-                                rawX = rx,
-                                rawY = ry,
-                                itemW = cw,
-                                itemH = chH,
-                                pageW = pageW,
-                                pageH = pageH,
-                                canPrev = latestOnMove != null && pageIndex > 0,
-                                canNext = latestOnMove != null && pageIndex < pageCount - 1,
-                                thresholdPx = magThresholdPx
-                            )
-                            magneticPull = pull
-                            val isReady = pull != null && pull.progress >= MAGNETIC_RELEASE_THRESHOLD
-                            if (isReady && !readyTicked) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                current = startBase.copy(
+                                    x = if (allowOverX) rawX else rawX.coerceIn(loX, hiX),
+                                    y = if (allowOverY) rawY else rawY.coerceIn(loY, hiY)
+                                )
+                                liveTransform = current
                             }
-                            readyTicked = isReady
                         }
                         ch.consume()
                     }
@@ -683,41 +934,64 @@ private fun OverlayImageBox(
 
                 if (moved) {
                     val cur = latestItem
-                    val bw = cur.widthNorm * pageW
-                    val bh = cur.heightNorm * pageH
-                    val asp = if (bh > 1f) bw / bh else 1f
-                    val nwPx = (bw * scaleMul).coerceIn(pageW * 0.08f, pageW * 0.96f)
-                    val nhPx = (nwPx / asp).coerceIn(pageH * 0.05f, pageH * 0.96f)
-                    val rx = cur.xNorm * pageW + dragDx - (nwPx - bw) * 0.5f
-                    val ry = cur.yNorm * pageH + dragDy - (nhPx - bh) * 0.5f
-                    val finalRot = snapCardinalAngle(cur.rotationDeg + rotDelta).first
-                    val newW = (nwPx / pageW).coerceIn(0.08f, 0.96f)
-                    val newH = (nhPx / pageH).coerceIn(0.05f, 0.96f)
+                    val finalW = current.width
+                    val finalH = current.height
+                    val finalRot = snapCardinalAngle(current.rotationDeg).first
+                    val newW = finalW / pageW
+                    val newH = finalH / pageH
 
                     val pullNow = magneticPull
                     val mover = latestOnMove
                     if (pullNow != null && pullNow.progress >= MAGNETIC_RELEASE_THRESHOLD && mover != null) {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         val targetPage = pageIndex + pullNow.direction
+                        val (loX, hiX) = computeLooseImageAxisBounds(finalW, pageW, minVisibleDpPx = minVisiblePx)
+                        val (loY, hiY) = computeLooseImageAxisBounds(finalH, pageH, minVisibleDpPx = minVisiblePx)
                         val entryX = when {
-                            latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction > 0 -> 0.03f
-                            latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction < 0 -> (0.97f - newW).coerceAtLeast(0.02f)
-                            else -> (rx / pageW).coerceIn(0.02f, (0.98f - newW).coerceAtLeast(0.02f))
+                            latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction > 0 ->
+                                (0.03f).coerceIn(loX / pageW, hiX / pageW)
+                            latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction < 0 ->
+                                (0.97f - newW).coerceIn(loX / pageW, hiX / pageW)
+                            else -> (current.x / pageW).coerceIn(loX / pageW, hiX / pageW)
                         }
                         val entryY = when {
-                            latestAxis == CrossPageAxis.VERTICAL && pullNow.direction > 0 -> 0.03f
-                            latestAxis == CrossPageAxis.VERTICAL && pullNow.direction < 0 -> (0.97f - newH).coerceAtLeast(0.02f)
-                            else -> (ry / pageH).coerceIn(0.02f, (0.98f - newH).coerceAtLeast(0.02f))
+                            latestAxis == CrossPageAxis.VERTICAL && pullNow.direction > 0 ->
+                                (0.03f).coerceIn(loY / pageH, hiY / pageH)
+                            latestAxis == CrossPageAxis.VERTICAL && pullNow.direction < 0 ->
+                                (0.97f - newH).coerceIn(loY / pageH, hiY / pageH)
+                            else -> (current.y / pageH).coerceIn(loY / pageH, hiY / pageH)
                         }
-                        dragDx = 0f; dragDy = 0f; scaleMul = 1f; rotDelta = 0f; magneticPull = null
-                        mover(targetPage, cur.copy(xNorm = entryX, yNorm = entryY, widthNorm = newW, heightNorm = newH, rotationDeg = finalRot))
+                        liveTransform = null
+                        magneticPull = null
+                        mover(
+                            targetPage,
+                            cur.copy(
+                                xNorm = entryX,
+                                yNorm = entryY,
+                                widthNorm = newW,
+                                heightNorm = newH,
+                                rotationDeg = finalRot
+                            )
+                        )
                     } else {
-                        val nx = (rx / pageW).coerceIn(0f, (1f - newW).coerceAtLeast(0f))
-                        val ny = (ry / pageH).coerceIn(0f, (1f - newH).coerceAtLeast(0f))
-                        dragDx = 0f; dragDy = 0f; scaleMul = 1f; rotDelta = 0f; magneticPull = null
-                        latestOnUpdate(cur.copy(xNorm = nx, yNorm = ny, widthNorm = newW, heightNorm = newH, rotationDeg = finalRot))
+                        val (loX, hiX) = computeLooseImageAxisBounds(finalW, pageW, minVisibleDpPx = minVisiblePx)
+                        val (loY, hiY) = computeLooseImageAxisBounds(finalH, pageH, minVisibleDpPx = minVisiblePx)
+                        val nx = current.x.coerceIn(loX, hiX) / pageW
+                        val ny = current.y.coerceIn(loY, hiY) / pageH
+                        liveTransform = null
+                        magneticPull = null
+                        latestOnUpdate(
+                            cur.copy(
+                                xNorm = nx,
+                                yNorm = ny,
+                                widthNorm = newW,
+                                heightNorm = newH,
+                                rotationDeg = finalRot
+                            )
+                        )
                     }
                 } else {
+                    liveTransform = null
                     magneticPull = null
                 }
             }
@@ -727,17 +1001,20 @@ private fun OverlayImageBox(
     Box(
         modifier = Modifier
             .offset { IntOffset((centerX - outerW * 0.5f).roundToInt(), (centerY - outerH * 0.5f).roundToInt()) }
-            .size(with(density) { outerW.toDp() }, with(density) { outerH.toDp() })
+            .unboundedExactSize(outerW, outerH)
             .onGloballyPositioned { coords ->
-                if (selected) OverlayGestureState.selectedItemBoundsInRoot = coords.boundsInRoot()
+                if (selected) OverlayGestureState.updateSelectionBounds(item.id, coords.boundsInRoot())
             }
     ) {
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
-                .size(with(density) { liveW.toDp() }, with(density) { liveH.toDp() })
-                .onGloballyPositioned { contentCenterRoot = it.boundsInRoot().center }
+                .unboundedExactSize(liveW, liveH)
                 .graphicsLayer { rotationZ = liveRot }
+                .onGloballyPositioned { coords ->
+                    bodyCoords = coords
+                    contentCenterRoot = coords.boundsInRoot().center
+                }
                 .then(
                     if (selected) Modifier.border(2.dp, Color(0xFF40C4FF), RoundedCornerShape(4.dp))
                     else if (editable) Modifier.border(1.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(4.dp))
@@ -750,7 +1027,7 @@ private fun OverlayImageBox(
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = "Eklenen görsel",
-                    contentScale = ContentScale.FillBounds,
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize().alpha(item.opacity.coerceIn(0.15f, 1f))
                 )
             } else {
@@ -761,6 +1038,78 @@ private fun OverlayImageBox(
         }
 
         if (selected) {
+            ImageResizeCorner.entries.forEach { corner ->
+                val cornerOff = rotateLocalDeltaToParent(
+                    Offset(corner.sx * liveW * 0.5f, corner.sy * liveH * 0.5f),
+                    liveRot
+                )
+                ImageCornerResizeHandle(
+                    handleKey = item.id to corner,
+                    color = Color(0xFF40C4FF),
+                    containerCoordsProvider = pageCoordsProvider,
+                    onResizeStart = { downPagePos ->
+                        val start = liveTransform ?: latestBaseTransform
+                        val startRect = ImageRectPx(start.x, start.y, start.width, start.height)
+                        val startCenter = Offset(startRect.x + startRect.width * 0.5f, startRect.y + startRect.height * 0.5f)
+                        val startCornerPos = startCenter + rotateLocalDeltaToParent(
+                            Offset(corner.sx * startRect.width * 0.5f, corner.sy * startRect.height * 0.5f),
+                            start.rotationDeg
+                        )
+                        activeCornerSession = CornerResizeSession(
+                            startRect = startRect,
+                            rotationDeg = start.rotationDeg,
+                            corner = corner,
+                            grabOffset = downPagePos - startCornerPos,
+                            aspect = latestAspect
+                        )
+                    },
+                    onResizeMove = { curPagePos ->
+                        val session = activeCornerSession ?: return@ImageCornerResizeHandle
+                        val resized = computeCornerResizeRect(
+                            startRect = session.startRect,
+                            rotationDeg = session.rotationDeg,
+                            corner = session.corner,
+                            draggedCornerPos = curPagePos - session.grabOffset,
+                            aspectRatio = session.aspect,
+                            minWidthPx = minW,
+                            minHeightPx = minH,
+                            maxWidthPx = maxW,
+                            maxHeightPx = maxH
+                        )
+                        val (loX, hiX) = computeLooseImageAxisBounds(resized.width, pageW, minVisibleDpPx = minVisiblePx)
+                        val (loY, hiY) = computeLooseImageAxisBounds(resized.height, pageH, minVisibleDpPx = minVisiblePx)
+                        liveTransform = ImageLiveTransform(
+                            x = resized.x.coerceIn(loX, hiX),
+                            y = resized.y.coerceIn(loY, hiY),
+                            width = resized.width,
+                            height = resized.height,
+                            rotationDeg = session.rotationDeg
+                        )
+                    },
+                    onResizeEnd = {
+                        val finalT = liveTransform
+                        activeCornerSession = null
+                        liveTransform = null
+                        if (finalT != null) {
+                            val (loX, hiX) = computeLooseImageAxisBounds(finalT.width, pageW, minVisibleDpPx = minVisiblePx)
+                            val (loY, hiY) = computeLooseImageAxisBounds(finalT.height, pageH, minVisibleDpPx = minVisiblePx)
+                            latestOnUpdate(
+                                latestItem.copy(
+                                    xNorm = finalT.x.coerceIn(loX, hiX) / pageW,
+                                    yNorm = finalT.y.coerceIn(loY, hiY) / pageH,
+                                    widthNorm = finalT.width / pageW,
+                                    heightNorm = finalT.height / pageH,
+                                    rotationDeg = normalizeAngleDeg(finalT.rotationDeg)
+                                )
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .offset { IntOffset(cornerOff.x.roundToInt(), cornerOff.y.roundToInt()) }
+                )
+            }
+
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
@@ -778,50 +1127,21 @@ private fun OverlayImageBox(
             FreeRotateKnob(
                 centerInRootProvider = { contentCenterRoot },
                 onRotateDelta = { delta ->
-                    val (snapped, isCardinal) = snapCardinalAngle(latestItem.rotationDeg + delta)
+                    val base = latestBaseTransform
+                    val (snapped, isCardinal) = snapCardinalAngle(base.rotationDeg + delta)
                     if (isCardinal && !wasSnapped) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     wasSnapped = isCardinal
-                    rotDelta = snapped - latestItem.rotationDeg
+                    liveTransform = base.copy(rotationDeg = snapped)
                 },
                 onRotateFinished = {
-                    val finalRot = snapCardinalAngle(latestItem.rotationDeg + rotDelta).first
-                    rotDelta = 0f; wasSnapped = false
+                    val finalRot = snapCardinalAngle((liveTransform ?: latestBaseTransform).rotationDeg).first
+                    liveTransform = null
+                    wasSnapped = false
                     latestOnUpdate(latestItem.copy(rotationDeg = finalRot))
                 },
                 modifier = Modifier
                     .align(Alignment.Center)
                     .offset { IntOffset(knobOffX, knobOffY) }
-            )
-
-            val brOffX = (cosR * (liveW * 0.5f) - sinR * (liveH * 0.5f)).roundToInt()
-            val brOffY = (sinR * (liveW * 0.5f) + cosR * (liveH * 0.5f)).roundToInt()
-            CornerResizeHandle(
-                color = Color(0xFF40C4FF),
-                onDrag = { dx, dy ->
-                    val localD = rotateParentDeltaToLocal(Offset(dx, dy), latestLiveRot)
-                    val curW = (latestItem.widthNorm * pageW * scaleMul).coerceAtLeast(10f)
-                    val delta = (localD.x + localD.y * aspect) * 0.5f
-                    val nextW = (curW + delta).coerceIn(pageW * 0.08f, pageW * 0.96f)
-                    scaleMul = (nextW / (latestItem.widthNorm * pageW)).coerceIn(0.18f, 5f)
-                },
-                onDragEnd = {
-                    val cur = latestItem
-                    val bw = cur.widthNorm * pageW
-                    val bh = cur.heightNorm * pageH
-                    val asp = if (bh > 1f) bw / bh else 1f
-                    val nw = (bw * scaleMul).coerceIn(pageW * 0.08f, pageW * 0.96f)
-                    val nh = (nw / asp).coerceIn(pageH * 0.05f, pageH * 0.96f)
-                    scaleMul = 1f
-                    latestOnUpdate(
-                        cur.copy(
-                            widthNorm = (nw / pageW).coerceIn(0.08f, 0.96f),
-                            heightNorm = (nh / pageH).coerceIn(0.05f, 0.96f)
-                        )
-                    )
-                },
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .offset { IntOffset(brOffX, brOffY) }
             )
 
             magneticPull?.let { pull ->
@@ -1446,6 +1766,47 @@ private fun OverlayStudyTapeBox(
     }
 }
 
+private fun computeImageMagneticPull(
+    axis: CrossPageAxis,
+    rawX: Float,
+    rawY: Float,
+    itemW: Float,
+    itemH: Float,
+    pageW: Float,
+    pageH: Float,
+    canPrev: Boolean,
+    canNext: Boolean,
+    thresholdPx: Float
+): MagneticEdgePull? {
+    val deadZone = thresholdPx * 0.16f
+    return when (axis) {
+        CrossPageAxis.VERTICAL -> {
+            val slack = minOf(itemH * 0.35f, pageH * 0.25f)
+            val pullStartMin = minOf(0f, pageH - itemH) - slack
+            val pullStartMax = maxOf(pageH - itemH, 0f) + slack
+            when {
+                canPrev && rawY < pullStartMin - deadZone ->
+                    MagneticEdgePull(-1, ((pullStartMin - rawY - deadZone) / (thresholdPx - deadZone)).coerceIn(0f, 1f))
+                canNext && rawY > pullStartMax + deadZone ->
+                    MagneticEdgePull(+1, ((rawY - pullStartMax - deadZone) / (thresholdPx - deadZone)).coerceIn(0f, 1f))
+                else -> null
+            }
+        }
+        CrossPageAxis.HORIZONTAL -> {
+            val slack = minOf(itemW * 0.35f, pageW * 0.25f)
+            val pullStartMin = minOf(0f, pageW - itemW) - slack
+            val pullStartMax = maxOf(pageW - itemW, 0f) + slack
+            when {
+                canPrev && rawX < pullStartMin - deadZone ->
+                    MagneticEdgePull(-1, ((pullStartMin - rawX - deadZone) / (thresholdPx - deadZone)).coerceIn(0f, 1f))
+                canNext && rawX > pullStartMax + deadZone ->
+                    MagneticEdgePull(+1, ((rawX - pullStartMax - deadZone) / (thresholdPx - deadZone)).coerceIn(0f, 1f))
+                else -> null
+            }
+        }
+    }
+}
+
 private fun computeMagneticPull(
     axis: CrossPageAxis,
     rawX: Float,
@@ -1484,6 +1845,74 @@ private fun computeMagneticPull(
 // =========================================================================
 // Ortak Tutamaçlar
 // =========================================================================
+
+@Composable
+internal fun ImageCornerResizeHandle(
+    handleKey: Any,
+    color: Color,
+    ringColor: Color = Color.White,
+    containerCoordsProvider: () -> LayoutCoordinates?,
+    onResizeStart: (containerPos: Offset) -> Unit,
+    onResizeMove: (containerPos: Offset) -> Unit,
+    onResizeEnd: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val latestContainerProvider by rememberUpdatedState(containerCoordsProvider)
+    val latestOnStart by rememberUpdatedState(onResizeStart)
+    val latestOnMove by rememberUpdatedState(onResizeMove)
+    val latestOnEnd by rememberUpdatedState(onResizeEnd)
+    var handleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(32.dp)
+            .onGloballyPositioned { handleCoords = it }
+            .pointerInput(handleKey) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+
+                    fun toContainer(pos: Offset): Offset? {
+                        val container = latestContainerProvider()
+                        val hc = handleCoords
+                        if (container != null && hc != null && container.isAttached && hc.isAttached) {
+                            return container.localPositionOf(hc, pos)
+                        }
+                        return null
+                    }
+
+                    val startPos = toContainer(down.position)
+                    if (startPos != null) {
+                        latestOnStart(startPos)
+                    }
+
+                    do {
+                        val ev = awaitPointerEvent()
+                        val ch = ev.changes.firstOrNull { it.id == down.id }
+                        if (ch != null) {
+                            if (ch.pressed) {
+                                val curPos = toContainer(ch.position)
+                                if (curPos != null) {
+                                    latestOnMove(curPos)
+                                }
+                            }
+                            ch.consume()
+                        }
+                    } while (ev.changes.any { it.id == down.id && it.pressed })
+                    latestOnEnd()
+                }
+            }
+    ) {
+        Box(
+            modifier = Modifier
+                .size(18.dp)
+                .clip(CircleShape)
+                .background(color)
+                .border(2.dp, ringColor, CircleShape)
+        )
+    }
+}
 
 @Composable
 internal fun CornerResizeHandle(
@@ -1719,21 +2148,29 @@ fun ImageCropAndAdjustDialog(
 
                 val bmp = fullBitmap
                 if (bmp != null) {
-                    val imgAspect = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.45f, 2.2f)
-                    Box(
+                    val imgAspect = if (bmp.height > 0) (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.05f, 20f) else 1f
+                    BoxWithConstraints(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 200.dp, max = 380.dp)
+                            .height(320.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color(0xFF101116))
                             .padding(10.dp)
                     ) {
-                        Box(modifier = Modifier.aspectRatio(imgAspect).fillMaxHeight()) {
+                        val availW = maxWidth
+                        val availH = maxHeight
+                        val boxAspect = if (availH.value > 0f) availW.value / availH.value else 1f
+                        val (fitW, fitH) = if (imgAspect >= boxAspect) {
+                            availW to (availW / imgAspect)
+                        } else {
+                            (availH * imgAspect) to availH
+                        }
+                        Box(modifier = Modifier.size(fitW, fitH)) {
                             Image(
                                 bitmap = bmp.asImageBitmap(),
                                 contentDescription = null,
-                                contentScale = ContentScale.FillBounds,
+                                contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize().alpha(opacity)
                             )
                             Canvas(
@@ -1842,14 +2279,24 @@ fun ImageCropAndAdjustDialog(
                             val newCropAspect = if (b != null && b.height > 0) {
                                 ((cRight - cLeft) * b.width) / ((cBottom - cTop) * b.height).coerceAtLeast(1f)
                             } else 1f
-                            var nw = item.widthNorm
-                            var nh = (nw * pageAspectRatio / newCropAspect).coerceIn(0.06f, 0.85f)
-                            if (nh > 0.78f) {
-                                nh = 0.78f
-                                nw = (nh * newCropAspect / pageAspectRatio).coerceIn(0.08f, 0.94f)
-                            }
+                            val safePageAspect = pageAspectRatio.coerceIn(0.2f, 5f)
+                            val (pw, ph) = computeProportionalImageSize(
+                                desiredWidthPx = item.widthNorm * safePageAspect,
+                                aspectRatio = newCropAspect,
+                                minWidthPx = 0.08f * safePageAspect,
+                                minHeightPx = 0.06f,
+                                maxWidthPx = 1.8f * safePageAspect,
+                                maxHeightPx = 1.8f
+                            )
+                            val nw = pw / safePageAspect
+                            val nh = ph
+                            val (loX, hiX) = computeLooseImageAxisBounds(nw, 1f, minVisibleDpPx = 0.06f)
+                            val nx = (item.xNorm + (item.widthNorm - nw) * 0.5f).coerceIn(loX, hiX)
+                            val ny = item.yNorm + (item.heightNorm - nh) * 0.5f
                             onSave(
                                 item.copy(
+                                    xNorm = nx,
+                                    yNorm = ny,
                                     widthNorm = nw,
                                     heightNorm = nh,
                                     cropLeft = cLeft,

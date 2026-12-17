@@ -1853,12 +1853,31 @@ internal fun drawAndroidImageNote(
         val top = img.yNorm * h
         val iw = img.widthNorm * w
         val ih = img.heightNorm * h
+        val bmpAspect = if (imgBmp.height > 0) imgBmp.width.toFloat() / imgBmp.height.toFloat() else 1f
+        val drawW: Float
+        val drawH: Float
+        if (iw > 0f && ih > 0f) {
+            if (iw / ih > bmpAspect) {
+                drawH = ih
+                drawW = ih * bmpAspect
+            } else {
+                drawW = iw
+                drawH = iw / bmpAspect
+            }
+        } else {
+            drawW = iw
+            drawH = ih
+        }
+        val cx = left + iw * 0.5f
+        val cy = top + ih * 0.5f
+        val drawLeft = cx - drawW * 0.5f
+        val drawTop = cy - drawH * 0.5f
         imgPaint.alpha = (img.opacity.coerceIn(0.15f, 1f) * 255f).roundToInt()
         canvas.save()
         if (abs(img.rotationDeg) > 0.05f) {
-            canvas.rotate(img.rotationDeg, left + iw / 2f, top + ih / 2f)
+            canvas.rotate(img.rotationDeg, cx, cy)
         }
-        canvas.drawBitmap(imgBmp, null, RectF(left, top, left + iw, top + ih), imgPaint)
+        canvas.drawBitmap(imgBmp, null, RectF(drawLeft, drawTop, drawLeft + drawW, drawTop + drawH), imgPaint)
         canvas.restore()
         imgPaint.alpha = 255
     } finally {

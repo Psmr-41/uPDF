@@ -885,6 +885,7 @@ fun InfiniteNotebookScreen(
     var viewportWState by remember { mutableFloatStateOf(1080f) }
     var viewportHState by remember { mutableFloatStateOf(1400f) }
     var containerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var paperCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     var activeStroke by remember { mutableStateOf<InkStroke?>(null) }
     var eraserCursor by remember { mutableStateOf<Offset?>(null) }
@@ -939,8 +940,15 @@ fun InfiniteNotebookScreen(
             scope.launch {
                 val imported = OverlayImageStore.importImage(context, uri) ?: return@launch
                 val (filePath, imgAspect) = imported
-                val wNorm = (0.44f / scaleAtPick).coerceIn(0.16f, 0.48f)
-                val hNorm = (wNorm / imgAspect).coerceIn(0.08f, 0.80f)
+                val desiredW = (0.44f / scaleAtPick).coerceIn(0.16f, 0.48f)
+                val (wNorm, hNorm) = computeProportionalImageSize(
+                    desiredWidthPx = desiredW,
+                    aspectRatio = imgAspect,
+                    minWidthPx = 0.10f,
+                    minHeightPx = 0.08f,
+                    maxWidthPx = 0.85f,
+                    maxHeightPx = 0.80f
+                )
                 val item = ImageNoteItem(
                     id = nextUniqueId(),
                     xNorm = (cx - wNorm * 0.5f).coerceIn(0.02f, (1f - wNorm).coerceAtLeast(0.02f)),
@@ -958,10 +966,10 @@ fun InfiniteNotebookScreen(
 
     LaunchedEffect(activeTool) {
         selectedItemId = null
-        OverlayGestureState.selectedItemBoundsInRoot = null
+        OverlayGestureState.clearSelectionBounds()
     }
     DisposableEffect(Unit) {
-        onDispose { OverlayGestureState.selectedItemBoundsInRoot = null }
+        onDispose { OverlayGestureState.clearSelectionBounds() }
     }
     BackHandler { onClose() }
 
@@ -1062,16 +1070,24 @@ fun InfiniteNotebookScreen(
                                 return@awaitEachGesture
                             }
 
+                            var wasMultiTouch = false
+                            var overlayOwnsMultiTouch = false
                             do {
                                 val ev = awaitPointerEvent(pass = PointerEventPass.Initial)
                                 val touches = ev.changes.filter { it.pressed && it.type == PointerType.Touch }
                                 val countChanged = ev.changes.any { it.pressed != it.previousPressed }
                                 if (touches.size >= 2) {
-                                    val selBounds = OverlayGestureState.selectedItemBoundsInRoot
-                                    val coords = containerCoords
-                                    val onSelectedOverlay = selBounds != null && coords != null &&
-                                            touches.any { selBounds.inflate(36f).contains(coords.localToRoot(it.position)) }
-                                    if (onSelectedOverlay) continue
+                                    if (!wasMultiTouch) {
+                                        val selBounds = OverlayGestureState.selectedItemBoundsInRoot
+                                        val coords = containerCoords
+                                        if (selBounds != null && coords != null &&
+                                            touches.any { selBounds.inflate(44f).contains(coords.localToRoot(it.position)) }
+                                        ) {
+                                            overlayOwnsMultiTouch = true
+                                        }
+                                    }
+                                    wasMultiTouch = true
+                                    if (overlayOwnsMultiTouch) continue
 
                                     if (!countChanged) {
                                         val zoomChange = ev.calculateZoom()
@@ -1146,6 +1162,7 @@ fun InfiniteNotebookScreen(
                                 translationX = offsetX
                                 transformOrigin = TransformOrigin(0f, 0f)
                             }
+                            .onGloballyPositioned { paperCoords = it }
                             .background(Color(meta.paperTheme.bgArgb))
                     ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
@@ -1165,20 +1182,24 @@ fun InfiniteNotebookScreen(
                                 imageNotes.forEach { img ->
                                     val topPx = img.yNorm * sheetW - scrollYPx
                                     val bottomPx = (img.yNorm + img.heightNorm) * sheetW - scrollYPx
-                                    if (bottomPx >= -sheetW * 0.5f && topPx <= (viewportH / scale) + sheetW * 0.5f) {
+                                    if (selectedItemId == img.id ||
+                                        (bottomPx >= -sheetW * 0.8f && topPx <= (viewportH / scale) + sheetW * 0.8f)
+                                    ) {
                                         key(img.id) {
                                             InfiniteOverlayImageBox(
                                                 item = img,
                                                 sheetW = sheetW,
                                                 scrollYPx = scrollYPx,
+                                                paperCoordsProvider = { paperCoords },
                                                 editable = activeTool == DrawingTool.IMAGE,
                                                 selected = activeTool == DrawingTool.IMAGE && selectedItemId == img.id,
                                                 onSelect = { selectedItemId = img.id },
                                                 onEditCrop = { editingImageCrop = img },
                                                 onDuplicate = {
+                                                    val (loX, hiX) = computeLooseImageAxisBounds(img.widthNorm * sheetW, sheetW)
                                                     val copy = img.copy(
                                                         id = nextUniqueId(),
-                                                        xNorm = (img.xNorm + 0.04f).coerceIn(0f, (1f - img.widthNorm).coerceAtLeast(0f)),
+                                                        xNorm = ((img.xNorm + 0.04f) * sheetW).coerceIn(loX, hiX) / sheetW,
                                                         yNorm = img.yNorm + 0.04f
                                                     )
                                                     imageNotes = imageNotes + copy
@@ -1758,11 +1779,27 @@ private fun DrawScope.drawInfinitePaperBackground(
     }
 }
 
+private data class NotebookPinchRef(
+    val span: Float,
+    val angleRad: Double,
+    val midWorld: Offset,
+    val state: ImageLiveTransform
+)
+
+private data class NotebookCornerSession(
+    val startRect: ImageRectPx,
+    val rotationDeg: Float,
+    val corner: ImageResizeCorner,
+    val grabOffsetWorld: Offset,
+    val aspect: Float
+)
+
 @Composable
 private fun InfiniteOverlayImageBox(
     item: ImageNoteItem,
     sheetW: Float,
     scrollYPx: Float,
+    paperCoordsProvider: () -> LayoutCoordinates?,
     editable: Boolean,
     selected: Boolean,
     onSelect: () -> Unit,
@@ -1775,6 +1812,12 @@ private fun InfiniteOverlayImageBox(
     val haptic = LocalHapticFeedback.current
     val padPx = with(density) { NOTEBOOK_HANDLE_PAD_DP.toPx() }
     val knobGapPx = with(density) { NOTEBOOK_KNOB_GAP_DP.toPx() }
+    val minVisiblePx = with(density) { 36.dp.toPx() }
+
+    val minW = sheetW * 0.08f
+    val minH = sheetW * 0.06f
+    val maxW = sheetW * 2.0f
+    val maxH = sheetW * 2.5f
 
     var bitmap by remember(item.filePath, item.cropLeft, item.cropTop, item.cropRight, item.cropBottom) {
         mutableStateOf<Bitmap?>(null)
@@ -1783,26 +1826,56 @@ private fun InfiniteOverlayImageBox(
         bitmap = withContext(Dispatchers.IO) { loadCroppedOverlayBitmap(item) }
     }
 
+    val aspect = resolveImageAspectRatio(bitmap, item, sheetW, sheetW)
+    val savedW = (item.widthNorm * sheetW).coerceAtLeast(1f)
+    val savedH = (item.heightNorm * sheetW).coerceAtLeast(1f)
+    val (baseW, baseH) = computeProportionalImageSize(savedW, aspect, minW, minH, maxW, maxH)
+    val baseX = item.xNorm * sheetW + (savedW - baseW) * 0.5f
+    val baseY = item.yNorm * sheetW + (savedH - baseH) * 0.5f
+    val baseTransform = ImageLiveTransform(
+        x = baseX,
+        y = baseY,
+        width = baseW,
+        height = baseH,
+        rotationDeg = normalizeAngleDeg(item.rotationDeg)
+    )
+
+    var liveTransform by remember(item.id) { mutableStateOf<ImageLiveTransform?>(null) }
+    var contentCenterRoot by remember(item.id) { mutableStateOf(Offset.Zero) }
+    var bodyCoords by remember(item.id) { mutableStateOf<LayoutCoordinates?>(null) }
+    var wasSnapped by remember(item.id) { mutableStateOf(false) }
+    var activeCornerSession by remember(item.id) { mutableStateOf<NotebookCornerSession?>(null) }
+
+    val activeTransform = liveTransform ?: baseTransform
+    val liveW = activeTransform.width
+    val liveH = activeTransform.height
+    val (minX, maxX) = computeLooseImageAxisBounds(liveW, sheetW, minVisibleDpPx = minVisiblePx)
+    val minY = computeLooseImageAxisBounds(liveH, sheetW, minVisibleDpPx = minVisiblePx).first
+    val liveX = activeTransform.x.coerceIn(minX, maxX)
+    val liveY = activeTransform.y.coerceAtLeast(minY) - scrollYPx
+    val liveRot = normalizeAngleDeg(activeTransform.rotationDeg)
+
     val latestItem by rememberUpdatedState(item)
     val latestOnUpdate by rememberUpdatedState(onUpdate)
+    val latestAspect by rememberUpdatedState(aspect)
+    val latestBaseTransform by rememberUpdatedState(baseTransform)
+    val latestScrollYPx by rememberUpdatedState(scrollYPx)
+    val latestPaperCoordsProvider by rememberUpdatedState(paperCoordsProvider)
 
-    var dragDx by remember(item.id) { mutableFloatStateOf(0f) }
-    var dragDy by remember(item.id) { mutableFloatStateOf(0f) }
-    var scaleMul by remember(item.id) { mutableFloatStateOf(1f) }
-    var rotDelta by remember(item.id) { mutableFloatStateOf(0f) }
-    var contentCenterRoot by remember(item.id) { mutableStateOf(Offset.Zero) }
-    var wasSnapped by remember(item.id) { mutableStateOf(false) }
+    fun toWorldPos(localPos: Offset): Offset? {
+        val paperC = latestPaperCoordsProvider()
+        val bodyC = bodyCoords
+        if (paperC != null && bodyC != null && paperC.isAttached && bodyC.isAttached) {
+            val paperPos = paperC.localPositionOf(bodyC, localPos)
+            return Offset(paperPos.x, paperPos.y + latestScrollYPx)
+        }
+        return null
+    }
 
-    val baseW = item.widthNorm * sheetW
-    val baseH = item.heightNorm * sheetW
-    val aspect = if (baseH > 1f) baseW / baseH else 1f
-    val liveW = (baseW * scaleMul).coerceIn(sheetW * 0.08f, sheetW * 0.96f)
-    val liveH = (liveW / aspect).coerceIn(sheetW * 0.06f, sheetW * 1.25f)
-
-    val liveX = (item.xNorm * sheetW + dragDx - (liveW - baseW) * 0.5f).coerceIn(0f, (sheetW - liveW).coerceAtLeast(0f))
-    val liveY = (item.yNorm * sheetW + dragDy - (liveH - baseH) * 0.5f).coerceAtLeast(0f) - scrollYPx
-    val liveRot = normalizeAngleDeg(item.rotationDeg + rotDelta)
-    val latestLiveRot by rememberUpdatedState(liveRot)
+    fun toRootPos(localPos: Offset): Offset? {
+        val bodyC = bodyCoords
+        return if (bodyC != null && bodyC.isAttached) bodyC.localToRoot(localPos) else null
+    }
 
     val rad = Math.toRadians(liveRot.toDouble())
     val cosR = cos(rad).toFloat()
@@ -1815,7 +1888,7 @@ private fun InfiniteOverlayImageBox(
     val centerY = liveY + liveH * 0.5f
 
     DisposableEffect(selected, item.id) {
-        onDispose { if (selected) OverlayGestureState.selectedItemBoundsInRoot = null }
+        onDispose { if (selected) OverlayGestureState.clearSelectionBounds(item.id) }
     }
 
     val gestureMod = if (editable) {
@@ -1825,30 +1898,84 @@ private fun InfiniteOverlayImageBox(
                 firstDown.consume()
                 onSelect()
 
+                val startBase = latestBaseTransform
+                val downRoot = toRootPos(firstDown.position) ?: firstDown.position
+                val slop = viewConfiguration.touchSlop
+
                 var moved = false
                 var usedMulti = false
-                val startPos = firstDown.position
-                val slop = viewConfiguration.touchSlop
+                var singleAnchorWorld: Offset? = null
+                var pinchRef: NotebookPinchRef? = null
+                var current = startBase
 
                 do {
                     val ev = awaitPointerEvent()
                     val pressed = ev.changes.filter { it.pressed }
                     val countChanged = ev.changes.any { it.pressed != it.previousPressed }
                     if (pressed.size >= 2) {
-                        usedMulti = true; moved = true
-                        if (!countChanged) {
-                            scaleMul = (scaleMul * ev.calculateZoom()).coerceIn(0.22f, 4.5f)
-                            rotDelta += ev.calculateRotation()
-                            val pParent = rotateLocalDeltaToParent(ev.calculatePan(), latestLiveRot)
-                            dragDx += pParent.x; dragDy += pParent.y
+                        usedMulti = true
+                        moved = true
+                        val p0 = toWorldPos(pressed[0].position)
+                        val p1 = toWorldPos(pressed[1].position)
+                        if (p0 != null && p1 != null) {
+                            val span = hypot(p1.x - p0.x, p1.y - p0.y)
+                            val angle = atan2((p1.y - p0.y).toDouble(), (p1.x - p0.x).toDouble())
+                            val mid = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
+                            if (pinchRef == null || countChanged) {
+                                pinchRef = NotebookPinchRef(
+                                    span = span.coerceAtLeast(16f),
+                                    angleRad = angle,
+                                    midWorld = mid,
+                                    state = current
+                                )
+                            } else {
+                                val ref = pinchRef!!
+                                val zoomFactor = (span / ref.span).coerceIn(0.1f, 10f)
+                                val angleDeltaDeg = Math.toDegrees(angle - ref.angleRad).toFloat()
+                                val panDelta = mid - ref.midWorld
+                                val (nw, nh) = computeProportionalImageSize(
+                                    desiredWidthPx = ref.state.width * zoomFactor,
+                                    aspectRatio = latestAspect,
+                                    minWidthPx = minW,
+                                    minHeightPx = minH,
+                                    maxWidthPx = maxW,
+                                    maxHeightPx = maxH
+                                )
+                                val refCx = ref.state.x + ref.state.width * 0.5f
+                                val refCy = ref.state.y + ref.state.height * 0.5f
+                                val (loX, hiX) = computeLooseImageAxisBounds(nw, sheetW, minVisibleDpPx = minVisiblePx)
+                                val loY = computeLooseImageAxisBounds(nh, sheetW, minVisibleDpPx = minVisiblePx).first
+                                current = ImageLiveTransform(
+                                    x = (refCx + panDelta.x - nw * 0.5f).coerceIn(loX, hiX),
+                                    y = (refCy + panDelta.y - nh * 0.5f).coerceAtLeast(loY),
+                                    width = nw,
+                                    height = nh,
+                                    rotationDeg = normalizeAngleDeg(ref.state.rotationDeg + angleDeltaDeg)
+                                )
+                                liveTransform = current
+                            }
                         }
                         ev.changes.forEach { it.consume() }
                     } else if (pressed.size == 1 && !usedMulti) {
                         val ch = pressed[0]
-                        if (!moved && (ch.position - startPos).getDistance() > slop) moved = true
+                        val curRoot = toRootPos(ch.position) ?: ch.position
+                        if (!moved && (curRoot - downRoot).getDistance() > slop) {
+                            moved = true
+                            singleAnchorWorld = toWorldPos(ch.position)
+                        }
                         if (!countChanged && moved) {
-                            val dParent = rotateLocalDeltaToParent(ch.position - ch.previousPosition, latestLiveRot)
-                            dragDx += dParent.x; dragDy += dParent.y
+                            val curWorld = toWorldPos(ch.position)
+                            val anchor = singleAnchorWorld ?: curWorld.also { singleAnchorWorld = it }
+                            if (curWorld != null && anchor != null) {
+                                val delta = curWorld - anchor
+                                val (loX, hiX) = computeLooseImageAxisBounds(startBase.width, sheetW, minVisibleDpPx = minVisiblePx)
+                                val loY = computeLooseImageAxisBounds(startBase.height, sheetW, minVisibleDpPx = minVisiblePx).first
+                                current = startBase.copy(
+                                    x = (startBase.x + delta.x).coerceIn(loX, hiX),
+                                    y = (startBase.y + delta.y).coerceAtLeast(loY)
+                                )
+                                liveTransform = current
+                            }
                         }
                         ch.consume()
                     }
@@ -1856,18 +1983,23 @@ private fun InfiniteOverlayImageBox(
 
                 if (moved) {
                     val cur = latestItem
-                    val bw = cur.widthNorm * sheetW
-                    val bh = cur.heightNorm * sheetW
-                    val asp = if (bh > 1f) bw / bh else 1f
-                    val nw = (bw * scaleMul).coerceIn(sheetW * 0.08f, sheetW * 0.96f)
-                    val nh = (nw / asp).coerceIn(sheetW * 0.06f, sheetW * 1.25f)
-                    val newW = (nw / sheetW).coerceIn(0.08f, 0.96f)
-                    val newH = (nh / sheetW).coerceIn(0.06f, 1.25f)
-                    val nx = ((cur.xNorm * sheetW + dragDx - (nw - bw) * 0.5f) / sheetW).coerceIn(0f, (1f - newW).coerceAtLeast(0f))
-                    val ny = ((cur.yNorm * sheetW + dragDy - (nh - bh) * 0.5f) / sheetW).coerceAtLeast(0f)
-                    val finalRot = snapCardinalAngle(cur.rotationDeg + rotDelta).first
-                    dragDx = 0f; dragDy = 0f; scaleMul = 1f; rotDelta = 0f
-                    latestOnUpdate(cur.copy(xNorm = nx, yNorm = ny, widthNorm = newW, heightNorm = newH, rotationDeg = finalRot))
+                    val (loX, hiX) = computeLooseImageAxisBounds(current.width, sheetW, minVisibleDpPx = minVisiblePx)
+                    val loY = computeLooseImageAxisBounds(current.height, sheetW, minVisibleDpPx = minVisiblePx).first
+                    val nx = current.x.coerceIn(loX, hiX) / sheetW
+                    val ny = current.y.coerceAtLeast(loY) / sheetW
+                    val finalRot = snapCardinalAngle(current.rotationDeg).first
+                    liveTransform = null
+                    latestOnUpdate(
+                        cur.copy(
+                            xNorm = nx,
+                            yNorm = ny,
+                            widthNorm = current.width / sheetW,
+                            heightNorm = current.height / sheetW,
+                            rotationDeg = finalRot
+                        )
+                    )
+                } else {
+                    liveTransform = null
                 }
             }
         }
@@ -1876,15 +2008,18 @@ private fun InfiniteOverlayImageBox(
     Box(
         modifier = Modifier
             .offset { IntOffset((centerX - outerW * 0.5f).roundToInt(), (centerY - outerH * 0.5f).roundToInt()) }
-            .size(with(density) { outerW.toDp() }, with(density) { outerH.toDp() })
-            .onGloballyPositioned { if (selected) OverlayGestureState.selectedItemBoundsInRoot = it.boundsInRoot() }
+            .unboundedExactSize(outerW, outerH)
+            .onGloballyPositioned { if (selected) OverlayGestureState.updateSelectionBounds(item.id, it.boundsInRoot()) }
     ) {
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
-                .size(with(density) { liveW.toDp() }, with(density) { liveH.toDp() })
-                .onGloballyPositioned { contentCenterRoot = it.boundsInRoot().center }
+                .unboundedExactSize(liveW, liveH)
                 .graphicsLayer { rotationZ = liveRot }
+                .onGloballyPositioned { coords ->
+                    bodyCoords = coords
+                    contentCenterRoot = coords.boundsInRoot().center
+                }
                 .then(
                     if (selected) Modifier.border(2.dp, Color(0xFF40C4FF), RoundedCornerShape(4.dp))
                     else if (editable) Modifier.border(1.dp, Color.Gray.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
@@ -1897,12 +2032,86 @@ private fun InfiniteOverlayImageBox(
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = null,
-                    contentScale = ContentScale.FillBounds,
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize().alpha(item.opacity.coerceIn(0.15f, 1f))
                 )
             }
         }
         if (selected) {
+            ImageResizeCorner.entries.forEach { corner ->
+                val cornerOff = rotateLocalDeltaToParent(
+                    Offset(corner.sx * liveW * 0.5f, corner.sy * liveH * 0.5f),
+                    liveRot
+                )
+                ImageCornerResizeHandle(
+                    handleKey = item.id to corner,
+                    color = Color(0xFF40C4FF),
+                    containerCoordsProvider = paperCoordsProvider,
+                    onResizeStart = { downPaperPos ->
+                        val downWorld = Offset(downPaperPos.x, downPaperPos.y + latestScrollYPx)
+                        val start = liveTransform ?: latestBaseTransform
+                        val startRect = ImageRectPx(start.x, start.y, start.width, start.height)
+                        val startCenter = Offset(startRect.x + startRect.width * 0.5f, startRect.y + startRect.height * 0.5f)
+                        val startCornerWorld = startCenter + rotateLocalDeltaToParent(
+                            Offset(corner.sx * startRect.width * 0.5f, corner.sy * startRect.height * 0.5f),
+                            start.rotationDeg
+                        )
+                        activeCornerSession = NotebookCornerSession(
+                            startRect = startRect,
+                            rotationDeg = start.rotationDeg,
+                            corner = corner,
+                            grabOffsetWorld = downWorld - startCornerWorld,
+                            aspect = latestAspect
+                        )
+                    },
+                    onResizeMove = { curPaperPos ->
+                        val session = activeCornerSession ?: return@ImageCornerResizeHandle
+                        val curWorld = Offset(curPaperPos.x, curPaperPos.y + latestScrollYPx)
+                        val resized = computeCornerResizeRect(
+                            startRect = session.startRect,
+                            rotationDeg = session.rotationDeg,
+                            corner = session.corner,
+                            draggedCornerPos = curWorld - session.grabOffsetWorld,
+                            aspectRatio = session.aspect,
+                            minWidthPx = minW,
+                            minHeightPx = minH,
+                            maxWidthPx = maxW,
+                            maxHeightPx = maxH
+                        )
+                        val (loX, hiX) = computeLooseImageAxisBounds(resized.width, sheetW, minVisibleDpPx = minVisiblePx)
+                        val loY = computeLooseImageAxisBounds(resized.height, sheetW, minVisibleDpPx = minVisiblePx).first
+                        liveTransform = ImageLiveTransform(
+                            x = resized.x.coerceIn(loX, hiX),
+                            y = resized.y.coerceAtLeast(loY),
+                            width = resized.width,
+                            height = resized.height,
+                            rotationDeg = session.rotationDeg
+                        )
+                    },
+                    onResizeEnd = {
+                        val finalT = liveTransform
+                        activeCornerSession = null
+                        liveTransform = null
+                        if (finalT != null) {
+                            val (loX, hiX) = computeLooseImageAxisBounds(finalT.width, sheetW, minVisibleDpPx = minVisiblePx)
+                            val loY = computeLooseImageAxisBounds(finalT.height, sheetW, minVisibleDpPx = minVisiblePx).first
+                            latestOnUpdate(
+                                latestItem.copy(
+                                    xNorm = finalT.x.coerceIn(loX, hiX) / sheetW,
+                                    yNorm = finalT.y.coerceAtLeast(loY) / sheetW,
+                                    widthNorm = finalT.width / sheetW,
+                                    heightNorm = finalT.height / sheetW,
+                                    rotationDeg = normalizeAngleDeg(finalT.rotationDeg)
+                                )
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .offset { IntOffset(cornerOff.x.roundToInt(), cornerOff.y.roundToInt()) }
+                )
+            }
+
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp).wrapContentWidth(unbounded = true)
@@ -1917,44 +2126,21 @@ private fun InfiniteOverlayImageBox(
             FreeRotateKnob(
                 centerInRootProvider = { contentCenterRoot },
                 onRotateDelta = { delta ->
-                    val (snapped, isCardinal) = snapCardinalAngle(latestItem.rotationDeg + delta)
+                    val base = latestBaseTransform
+                    val (snapped, isCardinal) = snapCardinalAngle(base.rotationDeg + delta)
                     if (isCardinal && !wasSnapped) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     wasSnapped = isCardinal
-                    rotDelta = snapped - latestItem.rotationDeg
+                    liveTransform = base.copy(rotationDeg = snapped)
                 },
                 onRotateFinished = {
-                    val finalRot = snapCardinalAngle(latestItem.rotationDeg + rotDelta).first
-                    rotDelta = 0f; wasSnapped = false
+                    val finalRot = snapCardinalAngle((liveTransform ?: latestBaseTransform).rotationDeg).first
+                    liveTransform = null
+                    wasSnapped = false
                     latestOnUpdate(latestItem.copy(rotationDeg = finalRot))
                 },
                 modifier = Modifier
                     .align(Alignment.Center)
                     .offset { IntOffset(knobOffX, knobOffY) }
-            )
-
-            val brOffX = (cosR * (liveW * 0.5f) - sinR * (liveH * 0.5f)).roundToInt()
-            val brOffY = (sinR * (liveW * 0.5f) + cosR * (liveH * 0.5f)).roundToInt()
-            CornerResizeHandle(
-                color = Color(0xFF40C4FF),
-                onDrag = { dx, dy ->
-                    val localD = rotateParentDeltaToLocal(Offset(dx, dy), latestLiveRot)
-                    val curW = (latestItem.widthNorm * sheetW * scaleMul).coerceAtLeast(10f)
-                    val nextW = (curW + (localD.x + localD.y * aspect) * 0.5f).coerceIn(sheetW * 0.08f, sheetW * 0.96f)
-                    scaleMul = (nextW / (latestItem.widthNorm * sheetW)).coerceIn(0.18f, 5f)
-                },
-                onDragEnd = {
-                    val cur = latestItem
-                    val bw = cur.widthNorm * sheetW
-                    val bh = cur.heightNorm * sheetW
-                    val asp = if (bh > 1f) bw / bh else 1f
-                    val nw = (bw * scaleMul).coerceIn(sheetW * 0.08f, sheetW * 0.96f)
-                    val nh = (nw / asp).coerceIn(sheetW * 0.06f, sheetW * 1.25f)
-                    scaleMul = 1f
-                    latestOnUpdate(cur.copy(widthNorm = nw / sheetW, heightNorm = nh / sheetW))
-                },
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .offset { IntOffset(brOffX, brOffY) }
             )
         }
     }
