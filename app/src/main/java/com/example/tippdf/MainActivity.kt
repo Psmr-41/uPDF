@@ -85,12 +85,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -119,6 +121,8 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+private const val COMPACT_SCREEN_WIDTH_DP = 600
 
 enum class DarkMode(val label: String) {
     LIGHT("Açık"),
@@ -1384,29 +1388,78 @@ private fun NotebookShelfCard(meta: InfiniteNotebookMeta, onOpen: () -> Unit, on
 
 @Composable
 private fun QuickToolsRow(onCreateNotebook: () -> Unit, onStartPhotoToPdf: () -> Unit, onOpenConverter: () -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        QuickToolCard("∞", "Not Defteri", "Sonsuz akışlı defter", Color(0xFFE67E22), onCreateNotebook, Modifier.weight(1f))
-        QuickToolCard("IMG", "Foto → PDF", "Fotoğrafları PDF yap", Color(0xFF3A7BD5), onStartPhotoToPdf, Modifier.weight(1f))
-        QuickToolCard("⇄", "Dönüştür", "Görsel, ZIP, Birleştir", Color(0xFF2E9E6F), onOpenConverter, Modifier.weight(1f))
+    val isCompactWidth = LocalConfiguration.current.screenWidthDp < COMPACT_SCREEN_WIDTH_DP
+    Row(
+        modifier = if (isCompactWidth) {
+            Modifier.fillMaxWidth().height(IntrinsicSize.Min)
+        } else {
+            Modifier.fillMaxWidth()
+        },
+        horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 8.dp else 10.dp)
+    ) {
+        val cardModifier = if (isCompactWidth) Modifier.weight(1f).fillMaxHeight() else Modifier.weight(1f)
+        QuickToolCard("∞", "Not Defteri", "Sonsuz akışlı defter", Color(0xFFE67E22), onCreateNotebook, isCompactWidth, cardModifier)
+        QuickToolCard("IMG", "Foto → PDF", "Fotoğrafları PDF yap", Color(0xFF3A7BD5), onStartPhotoToPdf, isCompactWidth, cardModifier)
+        QuickToolCard("⇄", "Dönüştür", "Görsel, ZIP, Birleştir", Color(0xFF2E9E6F), onOpenConverter, isCompactWidth, cardModifier)
     }
 }
 
 @Composable
-private fun QuickToolCard(badge: String, title: String, subtitle: String, accentColor: Color, onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun QuickToolCard(
+    badge: String,
+    title: String,
+    subtitle: String,
+    accentColor: Color,
+    onClick: () -> Unit,
+    isCompactWidth: Boolean,
+    modifier: Modifier = Modifier
+) {
     Card(
         colors = CardDefaults.cardColors(containerColor = Color(0xFF1B1D24)),
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(if (isCompactWidth) 14.dp else 16.dp),
         modifier = modifier.clickable(onClick = onClick)
     ) {
-        Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Surface(color = accentColor.copy(alpha = 0.2f), shape = RoundedCornerShape(10.dp), modifier = Modifier.size(38.dp)) {
-                Box(contentAlignment = Alignment.Center) { Text(badge, color = accentColor, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp) }
+        if (isCompactWidth) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Top
+            ) {
+                Surface(color = accentColor.copy(alpha = 0.2f), shape = RoundedCornerShape(10.dp), modifier = Modifier.size(34.dp)) {
+                    Box(contentAlignment = Alignment.Center) { Text(badge, color = accentColor, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp) }
+                }
+                Spacer(modifier = Modifier.height(7.dp))
+                Text(
+                    title,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    subtitle,
+                    color = Color(0xFF9E9EA8),
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
             }
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(subtitle, color = Color(0xFF9E9EA8), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        } else {
+            Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Surface(color = accentColor.copy(alpha = 0.2f), shape = RoundedCornerShape(10.dp), modifier = Modifier.size(38.dp)) {
+                    Box(contentAlignment = Alignment.Center) { Text(badge, color = accentColor, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp) }
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(subtitle, color = Color(0xFF9E9EA8), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
@@ -1414,28 +1467,58 @@ private fun QuickToolCard(badge: String, title: String, subtitle: String, accent
 
 @Composable
 private fun ContinueReadingCard(item: RecentPdf, onClick: () -> Unit) {
+    val isCompactWidth = LocalConfiguration.current.screenWidthDp < COMPACT_SCREEN_WIDTH_DP
     val progress = if (item.pageCount > 0) ((item.lastPage + 1).toFloat() / item.pageCount).coerceIn(0f, 1f) else 0f
+    val info = buildString {
+        if (item.pageCount > 0) append("Sayfa ${item.lastPage + 1} / ${item.pageCount}")
+        val rel = formatRelativeTime(item.lastOpenedMs)
+        if (rel.isNotEmpty()) { if (isNotEmpty()) append(" • "); append(rel) }
+    }
     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1D2029)), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
-        Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            PdfThumbnailBox(item.thumbPath, Modifier.width(84.dp).height(106.dp).clip(RoundedCornerShape(10.dp)))
-            Spacer(modifier = Modifier.width(16.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(if (isCompactWidth) 14.dp else 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PdfThumbnailBox(
+                item.thumbPath,
+                Modifier
+                    .width(if (isCompactWidth) 76.dp else 84.dp)
+                    .height(if (isCompactWidth) 100.dp else 106.dp)
+                    .clip(RoundedCornerShape(10.dp))
+            )
+            Spacer(modifier = Modifier.width(if (isCompactWidth) 12.dp else 16.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text("KALDIĞIN YERDEN DEVAM ET", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(item.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(if (isCompactWidth) 8.dp else 10.dp))
                 if (item.pageCount > 0) {
                     LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)))
                     Spacer(modifier = Modifier.height(6.dp))
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    val info = buildString {
-                        if (item.pageCount > 0) append("Sayfa ${item.lastPage + 1} / ${item.pageCount}")
-                        val rel = formatRelativeTime(item.lastOpenedMs)
-                        if (rel.isNotEmpty()) { if (isNotEmpty()) append(" • "); append(rel) }
+                if (isCompactWidth) {
+                    if (info.isNotEmpty()) {
+                        Text(info, fontSize = 12.sp, color = Color(0xFFB0B0BA), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(modifier = Modifier.height(8.dp))
                     }
-                    Text(info, fontSize = 12.sp, color = Color(0xFFB0B0BA))
-                    FilledTonalButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)) { Text("Devam Et", fontSize = 13.sp) }
+                    FilledTonalButton(
+                        onClick = onClick,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                        modifier = Modifier.align(Alignment.End).defaultMinSize(minHeight = 34.dp)
+                    ) {
+                        Text("Devam Et", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(info, fontSize = 12.sp, color = Color(0xFFB0B0BA), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        FilledTonalButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)) {
+                            Text("Devam Et", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                        }
+                    }
                 }
             }
         }
@@ -1561,6 +1644,7 @@ private fun PdfReaderScreen(
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showPageGrid by remember { mutableStateOf(false) }
     var showClearPageDialog by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
 
     val jumpRequests = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
 
@@ -1861,41 +1945,131 @@ private fun PdfReaderScreen(
         }
 
         // Üst okuma menüsü
+        val isCompactWidth = LocalConfiguration.current.screenWidthDp < COMPACT_SCREEN_WIDTH_DP
+        val isTopBarVisible = (showControls || controller == null) && !showPageGrid && activeTool == DrawingTool.NONE
+        LaunchedEffect(isTopBarVisible, isCompactWidth) {
+            if (!isTopBarVisible || !isCompactWidth) showOverflowMenu = false
+        }
         AnimatedVisibility(
-            visible = (showControls || controller == null) && !showPageGrid && activeTool == DrawingTool.NONE,
+            visible = isTopBarVisible,
             enter = slideInVertically { -it } + fadeIn(),
             exit = slideOutVertically { -it } + fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xEB1C1C1E), titleContentColor = Color.White, actionIconContentColor = Color.White),
-                navigationIcon = { TextButton(onClick = onClose) { Text("←", color = Color.White, fontSize = 20.sp) } },
+                navigationIcon = {
+                    if (isCompactWidth) {
+                        IconButton(onClick = onClose) { Text("←", color = Color.White, fontSize = 20.sp) }
+                    } else {
+                        TextButton(onClick = onClose) { Text("←", color = Color.White, fontSize = 20.sp) }
+                    }
+                },
                 title = {
                     Column {
                         Text(title.ifBlank { "uPDF" }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (controller != null && controller.pageCount > 0) {
-                            Text("Sayfa ${currentPageIndex + 1} / ${controller.pageCount}", fontSize = 11.sp, color = Color(0xFFB4B4BE))
+                            Text("Sayfa ${currentPageIndex + 1} / ${controller.pageCount}", fontSize = 11.sp, color = Color(0xFFB4B4BE), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 },
                 actions = {
-                    if (controller != null && controller.pageCount > 0) {
-                        TextButton(onClick = { onSetShowControls(false); activeToolName = DrawingTool.PEN.name }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                            Text("✎ Çiz", fontWeight = FontWeight.SemiBold)
+                    if (isCompactWidth) {
+                        if (controller != null && controller.pageCount > 0) {
+                            if (scale > 1.05f) {
+                                TextButton(
+                                    onClick = { resetZoom() },
+                                    contentPadding = PaddingValues(horizontal = 6.dp),
+                                    modifier = Modifier.defaultMinSize(minWidth = 40.dp)
+                                ) {
+                                    Text("%100", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            TextButton(
+                                onClick = { onSetShowControls(false); activeToolName = DrawingTool.PEN.name },
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                modifier = Modifier.defaultMinSize(minWidth = 44.dp)
+                            ) {
+                                Text("✎ Çiz", fontWeight = FontWeight.SemiBold)
+                            }
+                            IconButton(onClick = { showPageGrid = true }) {
+                                Text("⊞", color = Color.White, fontSize = 18.sp)
+                            }
+                            Box {
+                                IconButton(onClick = { showOverflowMenu = true }) {
+                                    Text("⋮", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                }
+                                DropdownMenu(
+                                    expanded = showOverflowMenu,
+                                    onDismissRequest = { showOverflowMenu = false },
+                                    containerColor = Color(0xFF23252D)
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Görünüm: ${viewMode.label}", color = Color.White) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            resetZoom()
+                                            onToggleViewMode()
+                                        }
+                                    )
+                                    if (viewMode == ViewMode.CONTINUOUS) {
+                                        DropdownMenuItem(
+                                            text = { Text("Sığdırma: ${fitMode.label}", color = Color.White) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                resetZoom()
+                                                onToggleFitMode()
+                                            }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("Tema: ${darkMode.label}", color = Color.White) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            onChangeDarkMode()
+                                        }
+                                    )
+                                    HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
+                                    DropdownMenuItem(
+                                        text = { Text("⚙ Görünüm Ayarları", color = Color.White) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showSettingsSheet = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("PDF Aç", color = Color.White) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            onPickNewPdf()
+                                        }
+                                    )
+                                }
+                            }
+                        } else {
+                            FilledTonalButton(onClick = onPickNewPdf, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), modifier = Modifier.padding(end = 8.dp)) {
+                                Text("PDF Aç")
+                            }
                         }
-                        TextButton(onClick = { showPageGrid = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("⊞", fontSize = 18.sp) }
-                        TextButton(onClick = { resetZoom(); onToggleViewMode() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(viewMode.label) }
-                        if (viewMode == ViewMode.CONTINUOUS) {
-                            TextButton(onClick = { resetZoom(); onToggleFitMode() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(fitMode.label) }
+                    } else {
+                        if (controller != null && controller.pageCount > 0) {
+                            TextButton(onClick = { onSetShowControls(false); activeToolName = DrawingTool.PEN.name }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                Text("✎ Çiz", fontWeight = FontWeight.SemiBold)
+                            }
+                            TextButton(onClick = { showPageGrid = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("⊞", fontSize = 18.sp) }
+                            TextButton(onClick = { resetZoom(); onToggleViewMode() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(viewMode.label) }
+                            if (viewMode == ViewMode.CONTINUOUS) {
+                                TextButton(onClick = { resetZoom(); onToggleFitMode() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(fitMode.label) }
+                            }
+                            TextButton(onClick = onChangeDarkMode, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(darkMode.label) }
+                            if (scale > 1.05f) {
+                                TextButton(onClick = { resetZoom() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("%100") }
+                            }
+                            TextButton(onClick = { showSettingsSheet = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("⚙", fontSize = 17.sp) }
                         }
-                        TextButton(onClick = onChangeDarkMode, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(darkMode.label) }
-                        if (scale > 1.05f) {
-                            TextButton(onClick = { resetZoom() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("%100") }
+                        FilledTonalButton(onClick = onPickNewPdf, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), modifier = Modifier.padding(end = 8.dp)) {
+                            Text("PDF Aç")
                         }
-                        TextButton(onClick = { showSettingsSheet = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("⚙", fontSize = 17.sp) }
-                    }
-                    FilledTonalButton(onClick = onPickNewPdf, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), modifier = Modifier.padding(end = 8.dp)) {
-                        Text("PDF Aç")
                     }
                 }
             )
@@ -2309,11 +2483,46 @@ private fun ViewerSettingsSheet(settings: ViewerSettings, onUpdate: (ViewerSetti
             }
             Spacer(modifier = Modifier.height(18.dp))
 
+            val isCompactWidth = LocalConfiguration.current.screenWidthDp < COMPACT_SCREEN_WIDTH_DP
             SettingsSectionTitle("Tek Sayfa Geçiş Yönü", "Tek Sayfa modunda slayt değiştirme ekseni")
             Spacer(modifier = Modifier.height(8.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SwipeDirection.entries.forEach { dir ->
-                    FilterChip(selected = settings.swipeDirection == dir, onClick = { onUpdate(settings.copy(swipeDirection = dir)) }, label = { Text(dir.label, fontSize = 13.sp, maxLines = 1) }, modifier = Modifier.weight(1f))
+            if (isCompactWidth) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SwipeDirection.entries.forEach { dir ->
+                        val selected = settings.swipeDirection == dir
+                        Surface(
+                            onClick = { onUpdate(settings.copy(swipeDirection = dir)) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+                            border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        ) {
+                            Box(
+                                modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = dir.label,
+                                    fontSize = 12.sp,
+                                    lineHeight = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SwipeDirection.entries.forEach { dir ->
+                        FilterChip(selected = settings.swipeDirection == dir, onClick = { onUpdate(settings.copy(swipeDirection = dir)) }, label = { Text(dir.label, fontSize = 13.sp, maxLines = 1) }, modifier = Modifier.weight(1f))
+                    }
                 }
             }
             SettingsDivider()
