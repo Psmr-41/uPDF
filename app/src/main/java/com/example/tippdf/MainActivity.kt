@@ -1,6 +1,7 @@
 package com.example.tippdf
 
 import android.app.Activity
+import android.content.ContentResolver
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -15,6 +16,7 @@ import android.provider.OpenableColumns
 import android.util.LruCache
 import android.view.MotionEvent
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -108,6 +110,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -455,8 +458,137 @@ private fun formatRelativeTime(timestampMs: Long): String {
     }
 }
 
+data class ExternalPdfRequest(
+    val id: Long,
+    val uri: Uri
+)
+
+private data class ResolvedExternalPdf(
+    val uri: Uri,
+    val displayTitle: String
+)
+
+private fun extractViewPdfUri(intent: Intent?): Uri? {
+    if (intent?.action != Intent.ACTION_VIEW) return null
+    val uri = intent.data ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri ?: return null
+    val scheme = uri.scheme?.lowercase(Locale.ROOT)
+    return if (scheme == ContentResolver.SCHEME_CONTENT || scheme == ContentResolver.SCHEME_FILE) uri else null
+}
+
+private fun openPdfFileDescriptor(context: Context, uri: Uri): ParcelFileDescriptor {
+    if (uri.scheme.equals(ContentResolver.SCHEME_FILE, ignoreCase = true)) {
+        val path = uri.path ?: throw IllegalStateException("PDF dosya yolu geçersiz.")
+        val file = File(path)
+        if (!file.exists() || !file.isFile) {
+            throw IllegalStateException("PDF dosyası bulunamadı.")
+        }
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+    return context.contentResolver.openFileDescriptor(uri, "r")
+        ?: throw IllegalStateException("PDF dosyası okunamadı.")
+}
+
+private object ExternalPdfImporter {
+    private const val IMPORTED_DIR_NAME = "imported_pdfs"
+
+    fun resolve(context: Context, uri: Uri): ResolvedExternalPdf? {
+        val displayTitle = resolveDisplayName(context, uri)
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+
+        if (scheme == ContentResolver.SCHEME_FILE) {
+            val path = uri.path ?: return null
+            val file = File(path)
+            if (!file.exists() || !file.isFile || !file.canRead()) return null
+            return ResolvedExternalPdf(Uri.fromFile(file), displayTitle)
+        }
+
+        if (scheme == ContentResolver.SCHEME_CONTENT) {
+            if (tryTakePersistableReadPermission(context, uri) && canOpenReadable(context, uri)) {
+                return ResolvedExternalPdf(uri, displayTitle)
+            }
+            val copiedFile = copyToDeterministicLocalFile(context, uri) ?: return null
+            return ResolvedExternalPdf(Uri.fromFile(copiedFile), displayTitle)
+        }
+
+        return null
+    }
+
+    private fun tryTakePersistableReadPermission(context: Context, uri: Uri): Boolean {
+        return try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+            context.contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isReadPermission
+            }
+        } catch (_: SecurityException) {
+            false
+        } catch (_: UnsupportedOperationException) {
+            false
+        }
+    }
+
+    private fun canOpenReadable(context: Context, uri: Uri): Boolean {
+        return runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun copyToDeterministicLocalFile(context: Context, uri: Uri): File? {
+        val importedDir = File(context.filesDir, IMPORTED_DIR_NAME).apply { mkdirs() }
+        val tempFile = File(importedDir, "tmp_${System.nanoTime()}.pdf")
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var totalBytes = 0L
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            input.use { src ->
+                FileOutputStream(tempFile).use { dst ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (true) {
+                        val read = src.read(buffer)
+                        if (read <= 0) break
+                        digest.update(buffer, 0, read)
+                        dst.write(buffer, 0, read)
+                        totalBytes += read
+                    }
+                    dst.flush()
+                }
+            }
+            if (totalBytes <= 0L) {
+                tempFile.delete()
+                return null
+            }
+            val sha256Hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val targetFile = File(importedDir, "$sha256Hex.pdf")
+            if (targetFile.exists() && targetFile.length() == totalBytes) {
+                tempFile.delete()
+                return targetFile
+            }
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            targetFile
+        } catch (_: Exception) {
+            tempFile.delete()
+            null
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
     var keepImmersive: Boolean = false
+    private var nextExternalRequestId = 1L
+    private var pendingExternalPdf by mutableStateOf<ExternalPdfRequest?>(null)
+
+    private fun enqueueExternalIntent(intent: Intent?) {
+        val uri = extractViewPdfUri(intent) ?: return
+        pendingExternalPdf = ExternalPdfRequest(id = nextExternalRequestId++, uri = uri)
+    }
 
     private fun updateStylusButtonState(ev: MotionEvent?) {
         if (ev == null) return
@@ -486,14 +618,30 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            enqueueExternalIntent(intent)
+        }
         enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF121214)) {
-                    TipPdfApp()
+                    TipPdfApp(
+                        externalPdfRequest = pendingExternalPdf,
+                        onExternalPdfHandled = { handledId ->
+                            if (pendingExternalPdf?.id == handledId) {
+                                pendingExternalPdf = null
+                            }
+                        }
+                    )
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        enqueueExternalIntent(intent)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -535,8 +683,7 @@ private fun ReaderWindowEffects(immersive: Boolean, keepScreenOn: Boolean) {
 class PdfController(context: Context, uri: Uri) {
     private val lock = Any()
     private var isClosed = false
-    private val fileDescriptor: ParcelFileDescriptor =
-        context.contentResolver.openFileDescriptor(uri, "r") ?: throw IllegalStateException("PDF dosyası okunamadı.")
+    private val fileDescriptor: ParcelFileDescriptor = openPdfFileDescriptor(context, uri)
     private val renderer: PdfRenderer = PdfRenderer(fileDescriptor)
 
     val pageCount: Int = renderer.pageCount
@@ -837,7 +984,10 @@ private fun applyAnatomyDarkMode(source: Bitmap): Bitmap {
 }
 
 @Composable
-fun TipPdfApp() {
+fun TipPdfApp(
+    externalPdfRequest: ExternalPdfRequest? = null,
+    onExternalPdfHandled: (Long) -> Unit = {}
+) {
     val context = LocalContext.current
 
     var activeUriString by rememberSaveable { mutableStateOf<String?>(null) }
@@ -857,6 +1007,7 @@ fun TipPdfApp() {
     var pendingPhotoUris by remember { mutableStateOf<List<Uri>?>(null) }
     var showConverterSheet by remember { mutableStateOf(false) }
     var showNotebookCreator by remember { mutableStateOf(false) }
+    var importingRequestId by remember { mutableStateOf<Long?>(null) }
 
     val darkMode = DarkMode.fromName(darkModeName)
     val fitMode = FitMode.fromName(fitModeName)
@@ -874,14 +1025,42 @@ fun TipPdfApp() {
 
     fun openPdfUri(uri: Uri, startPage: Int? = null, knownTitle: String? = null) {
         val uriStr = uri.toString()
-        val title = knownTitle?.takeIf { it.isNotBlank() } ?: resolveDisplayName(context, uri)
         val existing = recentPdfs.firstOrNull { it.uriString == uriStr }
+        val title = knownTitle?.takeIf { it.isNotBlank() && it != "Adsız Belge" }
+            ?: existing?.title?.takeIf { it.isNotBlank() }
+            ?: knownTitle?.takeIf { it.isNotBlank() }
+            ?: resolveDisplayName(context, uri)
         recentPdfs = RecentPdfStore.recordOpen(context, uriStr, title)
+        pendingPhotoUris = null
+        showConverterSheet = false
+        showNotebookCreator = false
         activeNotebookId = null
         activeTitle = title
         activePageIndex = startPage ?: existing?.lastPage ?: 0
         showControls = false
         activeUriString = uriStr
+    }
+
+    LaunchedEffect(externalPdfRequest?.id) {
+        val request = externalPdfRequest ?: return@LaunchedEffect
+        importingRequestId = request.id
+        try {
+            val resolved = withContext(Dispatchers.IO) {
+                ExternalPdfImporter.resolve(context, request.uri)
+            }
+            if (importingRequestId == request.id) {
+                if (resolved != null) {
+                    openPdfUri(resolved.uri, knownTitle = resolved.displayTitle)
+                } else {
+                    Toast.makeText(context, "PDF dosyası açılamadı.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } finally {
+            if (importingRequestId == request.id) {
+                importingRequestId = null
+            }
+            onExternalPdfHandled(request.id)
+        }
     }
 
     val pdfPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -900,7 +1079,8 @@ fun TipPdfApp() {
     }
     val currentUriStr = activeUriString
 
-    when {
+    Box(modifier = Modifier.fillMaxSize()) {
+        when {
         activeNotebook != null -> {
             ReaderWindowEffects(immersive = false, keepScreenOn = viewerSettings.keepScreenOn)
             InfiniteNotebookScreen(
@@ -1003,6 +1183,30 @@ fun TipPdfApp() {
                         openPdfUri(uri = uri, startPage = 0, knownTitle = title)
                     }
                 )
+            }
+        }
+    }
+
+        if (importingRequestId != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.55f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xFF1E1F24)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                        Text("PDF açılıyor...", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
             }
         }
     }
