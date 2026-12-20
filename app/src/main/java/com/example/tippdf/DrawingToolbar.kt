@@ -9,6 +9,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -27,6 +29,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -86,6 +89,7 @@ fun DrawingToolbar(
     exitLabel: String = "Bitti",
     showTapeTool: Boolean = true,
     alwaysShowExport: Boolean = false,
+    onCollapse: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val row1Scroll = rememberScrollState()
@@ -101,12 +105,18 @@ fun DrawingToolbar(
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .widthIn(max = 980.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = 10.dp,
+                        end = 10.dp,
+                        top = 8.dp,
+                        bottom = if (onCollapse != null) 4.dp else 8.dp
+                    ),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
             // 1. Satır: Sol taraf yumuşak kenar geçişli yatay kaydırma + Sağda SABİT Bitti butonu
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -483,6 +493,173 @@ fun DrawingToolbar(
                     canScrollBackward = row2Scroll.canScrollBackward,
                     canScrollForward = row2Scroll.canScrollForward,
                     modifier = Modifier.matchParentSize()
+                )
+            }
+        }
+
+            if (onCollapse != null) {
+                ToolbarCollapseHandle(onCollapse = onCollapse)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolbarCollapseHandle(
+    onCollapse: () -> Unit
+) {
+    val currentOnCollapse by rememberUpdatedState(onCollapse)
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(22.dp)
+            .pointerInput(Unit) {
+                val swipeThresholdPx = 14.dp.toPx()
+                val tapSlopPx = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val startPos = down.position
+                    var maxDist = 0f
+                    var lastDy = 0f
+                    var triggered = false
+                    do {
+                        val ev = awaitPointerEvent()
+                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        val dy = ch.position.y - startPos.y
+                        lastDy = dy
+                        val dist = (ch.position - startPos).getDistance()
+                        if (dist > maxDist) maxDist = dist
+                        if (!triggered && dy <= -swipeThresholdPx) {
+                            triggered = true
+                            currentOnCollapse()
+                        }
+                        ch.consume()
+                    } while (ev.changes.any { it.id == down.id && it.pressed })
+
+                    if (!triggered && (maxDist <= tapSlopPx || lastDy <= -tapSlopPx * 0.75f)) {
+                        currentOnCollapse()
+                    }
+                }
+            }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(36.dp)
+                    .height(3.5.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.28f))
+            )
+            Canvas(modifier = Modifier.size(width = 10.dp, height = 6.dp)) {
+                val p = Path().apply {
+                    moveTo(1.dp.toPx(), size.height - 1.dp.toPx())
+                    lineTo(size.width * 0.5f, 1.dp.toPx())
+                    lineTo(size.width - 1.dp.toPx(), size.height - 1.dp.toPx())
+                }
+                drawPath(
+                    path = p,
+                    color = Color.White.copy(alpha = 0.52f),
+                    style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun DrawingToolbarRestoreTab(
+    activeTool: DrawingTool,
+    activeColorArgb: Int? = null,
+    onExpand: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val currentOnExpand by rememberUpdatedState(onExpand)
+    val toolGlyph = when (activeTool) {
+        DrawingTool.PEN -> "✎"
+        DrawingTool.HIGHLIGHTER -> "🖍"
+        DrawingTool.ERASER -> "⌫"
+        DrawingTool.TEXT -> "T"
+        DrawingTool.IMAGE -> "🖼"
+        DrawingTool.TAPE -> "▬"
+        DrawingTool.NONE -> "✎"
+    }
+
+    Surface(
+        color = Color(0xB81C1D24),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+        shape = RoundedCornerShape(18.dp),
+        shadowElevation = 4.dp,
+        modifier = modifier
+            .statusBarsPadding()
+            .padding(top = 14.dp, end = 12.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .pointerInput(Unit) {
+                val swipeThresholdPx = 14.dp.toPx()
+                val tapSlopPx = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val startPos = down.position
+                    var maxDist = 0f
+                    var lastDy = 0f
+                    var triggered = false
+                    do {
+                        val ev = awaitPointerEvent()
+                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        val dy = ch.position.y - startPos.y
+                        lastDy = dy
+                        val dist = (ch.position - startPos).getDistance()
+                        if (dist > maxDist) maxDist = dist
+                        if (!triggered && dy >= swipeThresholdPx) {
+                            triggered = true
+                            currentOnExpand()
+                        }
+                        ch.consume()
+                    } while (ev.changes.any { it.id == down.id && it.pressed })
+
+                    if (!triggered && (maxDist <= tapSlopPx || lastDy >= tapSlopPx * 0.75f)) {
+                        currentOnExpand()
+                    }
+                }
+            }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = toolGlyph,
+                color = Color.White.copy(alpha = 0.92f),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (activeColorArgb != null &&
+                (activeTool == DrawingTool.PEN || activeTool == DrawingTool.HIGHLIGHTER || activeTool == DrawingTool.TAPE)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(Color(activeColorArgb))
+                        .border(0.8.dp, Color.White.copy(alpha = 0.55f), CircleShape)
+                )
+            }
+            Canvas(modifier = Modifier.size(width = 10.dp, height = 6.dp)) {
+                val p = Path().apply {
+                    moveTo(1.dp.toPx(), 1.dp.toPx())
+                    lineTo(size.width * 0.5f, size.height - 1.dp.toPx())
+                    lineTo(size.width - 1.dp.toPx(), 1.dp.toPx())
+                }
+                drawPath(
+                    path = p,
+                    color = Color(0xFF80D8FF),
+                    style = Stroke(width = 1.7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
             }
         }

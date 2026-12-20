@@ -11,6 +11,12 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -897,6 +903,7 @@ fun InfiniteNotebookScreen(
     var showLayerDialog by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var isToolbarCollapsed by remember(meta.id) { mutableStateOf(false) }
 
     ReaderWindowEffects(
         immersive = immersiveMode &&
@@ -1478,59 +1485,86 @@ fun InfiniteNotebookScreen(
             }
         }
 
-        // Üst Çizim & Not Araç Çubuğu
-        DrawingToolbar(
-            activeTool = activeTool,
-            drawingConfig = drawingConfig,
-            stylusOnly = stylusOnly,
-            penColorIdx = safePenColorIdx,
-            highlighterColorIdx = safeHlColorIdx,
-            penSizeIdx = safePenSizeIdx,
-            highlighterSizeIdx = safeHlSizeIdx,
-            activeTapeColorArgb = OverlayPalettes.tapeColors[0],
-            canUndo = undoStack.isNotEmpty(),
-            canRedo = redoStack.isNotEmpty(),
-            hasStrokesOnCurrentPage = strokes.isNotEmpty() || textNotes.isNotEmpty() || imageNotes.isNotEmpty(),
-            hasAnyAnnotations = true,
-            currentPageIndex = 0,
-            pageCount = 1,
-            onSelectTool = { activeToolName = it.name },
-            onSelectPenStyle = { onUpdateDrawingConfig(drawingConfig.copy(penStyle = it)) },
-            onToggleShapeSnap = { onUpdateDrawingConfig(drawingConfig.copy(shapeSnapEnabled = !drawingConfig.shapeSnapEnabled)) },
-            onSelectEraserMode = { onUpdateDrawingConfig(drawingConfig.copy(eraserMode = it)) },
-            onChangeEraserRadius = { onUpdateDrawingConfig(drawingConfig.copy(eraserRadiusNorm = it)) },
-            onOpenLayerOrder = { showLayerDialog = true },
-            onToggleStylusOnly = { stylusOnly = !stylusOnly },
-            onSelectPenColorSlot = { penColorIdx = it },
-            onEditPenColorSlot = { editingColorSlot = false to it },
-            onSelectHighlighterColorSlot = { highlighterColorIdx = it },
-            onEditHighlighterColorSlot = { editingColorSlot = true to it },
-            onSelectPenSizeSlot = { penSizeIdx = it },
-            onEditPenSizeSlot = { editingSizeSlot = false to it },
-            onSelectHighlighterSizeSlot = { highlighterSizeIdx = it },
-            onEditHighlighterSizeSlot = { editingSizeSlot = true to it },
-            onSelectTapeColor = {},
-            onAddTextCenter = {
-                val (cx, cy) = currentViewCenterNorm()
-                val defaultW = (0.42f / scale.coerceAtLeast(1f)).coerceIn(0.18f, 0.44f)
-                val spawnX = (cx - defaultW * 0.5f).coerceIn(0.03f, (1f - defaultW).coerceAtLeast(0.03f))
-                val spawnY = (cy - 0.04f).coerceAtLeast(0.03f)
-                textEditReq = NotebookTextEditReq(existing = null, xNorm = spawnX, yNorm = spawnY)
-            },
-            onPickImageForPage = { imagePickerLauncher.launch("image/*") },
-            onAddTapeCenter = {},
-            onRequestExportPdf = { showExportDialog = true },
-            onUndo = { undo() },
-            onRedo = { redo() },
-            onRequestClearPage = { showClearDialog = true },
-            onPrevPage = {},
-            onNextPage = {},
-            onExitDrawing = onClose,
-            exitLabel = "← Çık",
-            showTapeTool = false,
-            alwaysShowExport = true,
+        // Üst Çizim & Not Araç Çubuğu (gizlenebilir)
+        val restoreTabColorArgb = when (activeTool) {
+            DrawingTool.PEN -> penColorArgb
+            DrawingTool.HIGHLIGHTER -> highlighterColorArgb
+            else -> null
+        }
+
+        AnimatedVisibility(
+            visible = !isToolbarCollapsed,
+            enter = slideInVertically(tween(220)) { -it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(200)) { -it } + fadeOut(tween(150)),
             modifier = Modifier.align(Alignment.TopCenter)
-        )
+        ) {
+            DrawingToolbar(
+                activeTool = activeTool,
+                drawingConfig = drawingConfig,
+                stylusOnly = stylusOnly,
+                penColorIdx = safePenColorIdx,
+                highlighterColorIdx = safeHlColorIdx,
+                penSizeIdx = safePenSizeIdx,
+                highlighterSizeIdx = safeHlSizeIdx,
+                activeTapeColorArgb = OverlayPalettes.tapeColors[0],
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty(),
+                hasStrokesOnCurrentPage = strokes.isNotEmpty() || textNotes.isNotEmpty() || imageNotes.isNotEmpty(),
+                hasAnyAnnotations = true,
+                currentPageIndex = 0,
+                pageCount = 1,
+                onSelectTool = { activeToolName = it.name },
+                onSelectPenStyle = { onUpdateDrawingConfig(drawingConfig.copy(penStyle = it)) },
+                onToggleShapeSnap = { onUpdateDrawingConfig(drawingConfig.copy(shapeSnapEnabled = !drawingConfig.shapeSnapEnabled)) },
+                onSelectEraserMode = { onUpdateDrawingConfig(drawingConfig.copy(eraserMode = it)) },
+                onChangeEraserRadius = { onUpdateDrawingConfig(drawingConfig.copy(eraserRadiusNorm = it)) },
+                onOpenLayerOrder = { showLayerDialog = true },
+                onToggleStylusOnly = { stylusOnly = !stylusOnly },
+                onSelectPenColorSlot = { penColorIdx = it },
+                onEditPenColorSlot = { editingColorSlot = false to it },
+                onSelectHighlighterColorSlot = { highlighterColorIdx = it },
+                onEditHighlighterColorSlot = { editingColorSlot = true to it },
+                onSelectPenSizeSlot = { penSizeIdx = it },
+                onEditPenSizeSlot = { editingSizeSlot = false to it },
+                onSelectHighlighterSizeSlot = { highlighterSizeIdx = it },
+                onEditHighlighterSizeSlot = { editingSizeSlot = true to it },
+                onSelectTapeColor = {},
+                onAddTextCenter = {
+                    val (cx, cy) = currentViewCenterNorm()
+                    val defaultW = (0.42f / scale.coerceAtLeast(1f)).coerceIn(0.18f, 0.44f)
+                    val spawnX = (cx - defaultW * 0.5f).coerceIn(0.03f, (1f - defaultW).coerceAtLeast(0.03f))
+                    val spawnY = (cy - 0.04f).coerceAtLeast(0.03f)
+                    textEditReq = NotebookTextEditReq(existing = null, xNorm = spawnX, yNorm = spawnY)
+                },
+                onPickImageForPage = { imagePickerLauncher.launch("image/*") },
+                onAddTapeCenter = {},
+                onRequestExportPdf = { showExportDialog = true },
+                onUndo = { undo() },
+                onRedo = { redo() },
+                onRequestClearPage = { showClearDialog = true },
+                onPrevPage = {},
+                onNextPage = {},
+                onExitDrawing = onClose,
+                exitLabel = "← Çık",
+                showTapeTool = false,
+                alwaysShowExport = true,
+                onCollapse = { isToolbarCollapsed = true }
+            )
+        }
+
+        // Araç çubuğu gizliyken üst sağ geri getirme kulakçığı
+        AnimatedVisibility(
+            visible = isToolbarCollapsed,
+            enter = slideInVertically(tween(200)) { -it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(160)) { -it } + fadeOut(tween(120)),
+            modifier = Modifier.align(Alignment.TopEnd)
+        ) {
+            DrawingToolbarRestoreTab(
+                activeTool = activeTool,
+                activeColorArgb = restoreTabColorArgb,
+                onExpand = { isToolbarCollapsed = false }
+            )
+        }
 
         // Sağ alt bilgi rozeti
         Row(

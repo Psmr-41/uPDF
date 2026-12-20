@@ -6,7 +6,7 @@
 - [x] Sonsuz Not Defteri uzaklaştırma (zoom-out, ~0.55f–0.65f alt sınır)
 
 ## Faz 2 — Ergonomi ve Girdi Desteği
-- [ ] Çizim modunda gizlenebilir üst araç paneli (Android bildirim çubuğuyla çakışmayan alt tutamaç + köşe kulakçığı)
+- [x] Çizim modunda gizlenebilir üst araç paneli (Android bildirim çubuğuyla çakışmayan alt tutamaç + köşe kulakçığı)
 - [ ] Klavye ve mouse desteği (okuma modunda mouse sol tık sürükleme, çizim modunda mouse sağ tık = S-Pen yan tuşu silgisi, temel klavye kısayolları)
 
 ## Faz 3 — Büyük Özellikler

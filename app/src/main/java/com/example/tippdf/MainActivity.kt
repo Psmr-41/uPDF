@@ -1646,6 +1646,7 @@ private fun PdfReaderScreen(
     var showPageGrid by remember { mutableStateOf(false) }
     var showClearPageDialog by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var isToolbarCollapsed by remember(uriString) { mutableStateOf(false) }
 
     val jumpRequests = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
 
@@ -1698,6 +1699,14 @@ private fun PdfReaderScreen(
     LaunchedEffect(activeTool) {
         selectedOverlayId = null
         OverlayGestureState.clearSelectionBounds()
+        if (activeTool == DrawingTool.NONE) {
+            isToolbarCollapsed = false
+        }
+    }
+    LaunchedEffect(isToolbarCollapsed) {
+        if (isToolbarCollapsed) {
+            pageLocator.toolbarHeightPx = 0f
+        }
     }
     DisposableEffect(Unit) {
         onDispose { OverlayGestureState.clearSelectionBounds() }
@@ -2083,11 +2092,19 @@ private fun PdfReaderScreen(
             )
         }
 
-        // Sabit 'Bitti' butonlu araç çubuğu
+        val isDrawingUiActive = controller != null && controller.pageCount > 0 && activeTool != DrawingTool.NONE && !showPageGrid
+        val restoreTabColorArgb = when (activeTool) {
+            DrawingTool.PEN -> penColorArgb
+            DrawingTool.HIGHLIGHTER -> highlighterColorArgb
+            DrawingTool.TAPE -> selectedTapeEntry?.second?.colorArgb ?: activeTapeColorArgb
+            else -> null
+        }
+
+        // Sabit 'Bitti' butonlu gizlenebilir araç çubuğu
         AnimatedVisibility(
-            visible = controller != null && controller.pageCount > 0 && activeTool != DrawingTool.NONE && !showPageGrid,
-            enter = slideInVertically { -it } + fadeIn(),
-            exit = slideOutVertically { -it } + fadeOut(),
+            visible = isDrawingUiActive && !isToolbarCollapsed,
+            enter = slideInVertically(tween(220)) { -it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(200)) { -it } + fadeOut(tween(150)),
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .onGloballyPositioned { pageLocator.toolbarHeightPx = it.size.height.toFloat() }
@@ -2188,9 +2205,24 @@ private fun PdfReaderScreen(
                     onRequestClearPage = { showClearPageDialog = true },
                     onPrevPage = { if (currentPageIndex > 0) { resetZoom(); jumpRequests.tryEmit(currentPageIndex - 1) } },
                     onNextPage = { if (currentPageIndex < controller.pageCount - 1) { resetZoom(); jumpRequests.tryEmit(currentPageIndex + 1) } },
-                    onExitDrawing = { activeToolName = DrawingTool.NONE.name }
+                    onExitDrawing = { activeToolName = DrawingTool.NONE.name },
+                    onCollapse = { isToolbarCollapsed = true }
                 )
             }
+        }
+
+        // Araç çubuğu gizliyken üst sağ geri getirme kulakçığı
+        AnimatedVisibility(
+            visible = isDrawingUiActive && isToolbarCollapsed,
+            enter = slideInVertically(tween(200)) { -it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(160)) { -it } + fadeOut(tween(120)),
+            modifier = Modifier.align(Alignment.TopEnd)
+        ) {
+            DrawingToolbarRestoreTab(
+                activeTool = activeTool,
+                activeColorArgb = restoreTabColorArgb,
+                onExpand = { isToolbarCollapsed = false }
+            )
         }
 
         // Alt hızlı sayfa gezinti çubuğu
