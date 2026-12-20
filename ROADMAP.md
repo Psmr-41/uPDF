@@ -7,7 +7,7 @@
 
 ## Faz 2 — Ergonomi ve Girdi Desteği
 - [x] Çizim modunda gizlenebilir üst araç paneli (Android bildirim çubuğuyla çakışmayan alt tutamaç + köşe kulakçığı)
-- [ ] Klavye ve mouse desteği (okuma modunda mouse sol tık sürükleme, çizim modunda mouse sağ tık = S-Pen yan tuşu silgisi, temel klavye kısayolları)
+- [x] Klavye ve mouse desteği (okuma modunda mouse sol tık sürükleme, çizim modunda mouse sağ tık = S-Pen yan tuşu silgisi, temel klavye kısayolları)
 
 ## Faz 3 — Büyük Özellikler
 - [ ] Hayalet Notlar — Aşama 1: Sonsuz Not Defteri içinde numaralı slayt kartları (serbest numara atlama, isteğe bağlı silik referans görsel, ayrı sayfa PDF çıktısı)

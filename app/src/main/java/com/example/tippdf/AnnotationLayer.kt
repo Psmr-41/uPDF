@@ -13,10 +13,12 @@ import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.SystemClock
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.LruCache
+import android.view.KeyEvent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -65,6 +67,105 @@ import kotlin.math.sqrt
 object StylusHardwareState {
     @Volatile
     var isSideButtonPressed: Boolean = false
+    @Volatile
+    var isMouseSecondaryPressed: Boolean = false
+    @Volatile
+    var lastMouseSecondaryEventUptimeMs: Long = 0L
+    @Volatile
+    var suppressMouseBack: Boolean = false
+}
+
+object KeyboardShortcutHost {
+    @Volatile
+    var activeHandler: ((KeyEvent) -> Boolean)? = null
+}
+
+internal fun dispatchDocumentShortcutKey(
+    event: KeyEvent,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onNavLeft: () -> Unit,
+    onNavRight: () -> Unit,
+    onNavUp: () -> Unit,
+    onNavDown: () -> Unit,
+    onPageUp: () -> Unit,
+    onPageDown: () -> Unit,
+    onZoomIn: () -> Unit,
+    onZoomOut: () -> Unit,
+    onResetZoom: () -> Unit,
+    onEscape: () -> Boolean
+): Boolean {
+    if (event.action != KeyEvent.ACTION_DOWN) return false
+    if (event.isAltPressed || event.isMetaPressed) return false
+
+    val ctrl = event.isCtrlPressed
+    val shift = event.isShiftPressed
+    val keyCode = event.keyCode
+
+    if (ctrl) {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_Z -> {
+                if (shift) onRedo() else onUndo()
+                true
+            }
+            KeyEvent.KEYCODE_Y -> {
+                if (!shift) {
+                    onRedo()
+                    true
+                } else false
+            }
+            KeyEvent.KEYCODE_PLUS,
+            KeyEvent.KEYCODE_EQUALS,
+            KeyEvent.KEYCODE_NUMPAD_ADD -> {
+                onZoomIn()
+                true
+            }
+            KeyEvent.KEYCODE_MINUS,
+            KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> {
+                onZoomOut()
+                true
+            }
+            KeyEvent.KEYCODE_0,
+            KeyEvent.KEYCODE_NUMPAD_0 -> {
+                if (!shift && event.repeatCount == 0) {
+                    onResetZoom()
+                    true
+                } else false
+            }
+            else -> false
+        }
+    }
+
+    return when (keyCode) {
+        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+            onNavRight()
+            true
+        }
+        KeyEvent.KEYCODE_DPAD_LEFT -> {
+            onNavLeft()
+            true
+        }
+        KeyEvent.KEYCODE_DPAD_DOWN -> {
+            onNavDown()
+            true
+        }
+        KeyEvent.KEYCODE_DPAD_UP -> {
+            onNavUp()
+            true
+        }
+        KeyEvent.KEYCODE_PAGE_DOWN -> {
+            onPageDown()
+            true
+        }
+        KeyEvent.KEYCODE_PAGE_UP -> {
+            onPageUp()
+            true
+        }
+        KeyEvent.KEYCODE_ESCAPE -> {
+            if (event.repeatCount == 0) onEscape() else true
+        }
+        else -> false
+    }
 }
 
 private val strokeIdGenerator = AtomicLong(System.nanoTime())
@@ -1491,14 +1592,19 @@ fun PageAnnotationCanvas(
 
                 val isStylus = firstDown.type == PointerType.Stylus ||
                         firstDown.type == PointerType.Eraser
-                if (currentStylusOnly && !isStylus) return@awaitEachGesture
+                val isMouse = firstDown.type == PointerType.Mouse
+                val mouseRightHeld = isMouse && (
+                        StylusHardwareState.isMouseSecondaryPressed ||
+                                currentEvent.buttons.isSecondaryPressed
+                        )
+                if (currentStylusOnly && !isStylus && !mouseRightHeld) return@awaitEachGesture
 
                 val stylusButtonHeld = isStylus && (
                         StylusHardwareState.isSideButtonPressed ||
                                 currentEvent.buttons.isSecondaryPressed ||
                                 currentEvent.buttons.isTertiaryPressed
                         )
-                val toolNow = if (firstDown.type == PointerType.Eraser || stylusButtonHeld) {
+                val toolNow = if (firstDown.type == PointerType.Eraser || stylusButtonHeld || mouseRightHeld) {
                     DrawingTool.ERASER
                 } else {
                     currentTool
@@ -1599,10 +1705,16 @@ fun PageAnnotationCanvas(
                                     break
                                 }
 
-                                val lateButtonPress = isStylus && !switchedToEraser && pts.size <= 5 && (
-                                        StylusHardwareState.isSideButtonPressed ||
-                                                event.buttons.isSecondaryPressed ||
-                                                event.buttons.isTertiaryPressed
+                                val lateButtonPress = !switchedToEraser && pts.size <= 5 && (
+                                        (isStylus && (
+                                                StylusHardwareState.isSideButtonPressed ||
+                                                        event.buttons.isSecondaryPressed ||
+                                                        event.buttons.isTertiaryPressed
+                                                )) ||
+                                                (isMouse && (
+                                                        StylusHardwareState.isMouseSecondaryPressed ||
+                                                                event.buttons.isSecondaryPressed
+                                                        ))
                                         )
                                 if (lateButtonPress) {
                                     switchedToEraser = true

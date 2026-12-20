@@ -12,10 +12,14 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.LruCache
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -37,6 +41,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -80,7 +85,11 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -120,6 +129,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 private const val COMPACT_SCREEN_WIDTH_DP = 600
@@ -588,6 +598,7 @@ class MainActivity : ComponentActivity() {
     var keepImmersive: Boolean = false
     private var nextExternalRequestId = 1L
     private var pendingExternalPdf by mutableStateOf<ExternalPdfRequest?>(null)
+    private var consumedShortcutKeyCode: Int = KeyEvent.KEYCODE_UNKNOWN
 
     private fun enqueueExternalIntent(intent: Intent?) {
         val uri = extractViewPdfUri(intent) ?: return
@@ -608,16 +619,87 @@ class MainActivity : ComponentActivity() {
             val isEraserTip = (0 until ev.pointerCount).any { ev.getToolType(it) == MotionEvent.TOOL_TYPE_ERASER }
             StylusHardwareState.isSideButtonPressed = isEraserTip || ((ev.buttonState and mask) != 0)
         }
+
+        val hasMouse = (0 until ev.pointerCount).any { idx ->
+            ev.getToolType(idx) == MotionEvent.TOOL_TYPE_MOUSE
+        } || ev.isFromSource(InputDevice.SOURCE_MOUSE)
+        if (hasMouse) {
+            val action = ev.actionMasked
+            val secondaryDown = (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
+            val isSecondaryButtonAction =
+                (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) &&
+                        ev.actionButton == MotionEvent.BUTTON_SECONDARY
+            if (secondaryDown || isSecondaryButtonAction) {
+                StylusHardwareState.lastMouseSecondaryEventUptimeMs = SystemClock.uptimeMillis()
+            }
+            StylusHardwareState.isMouseSecondaryPressed = when (action) {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> false
+                MotionEvent.ACTION_BUTTON_RELEASE ->
+                    if (ev.actionButton == MotionEvent.BUTTON_SECONDARY) false else secondaryDown
+                else -> secondaryDown
+            }
+        }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
         updateStylusButtonState(ev)
-        return super.dispatchTouchEvent(ev)
+        val handled = super.dispatchTouchEvent(ev)
+        if (!handled && ev != null && StylusHardwareState.suppressMouseBack) {
+            val isMouse = (0 until ev.pointerCount).any { ev.getToolType(it) == MotionEvent.TOOL_TYPE_MOUSE } ||
+                    ev.isFromSource(InputDevice.SOURCE_MOUSE)
+            if (isMouse) {
+                val isSecondary = (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
+                val justReleasedSecondary = ev.actionMasked == MotionEvent.ACTION_UP &&
+                        (SystemClock.uptimeMillis() - StylusHardwareState.lastMouseSecondaryEventUptimeMs) < 140L
+                if (isSecondary || justReleasedSecondary) return true
+            }
+        }
+        return handled
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent?): Boolean {
         updateStylusButtonState(ev)
-        return super.dispatchGenericMotionEvent(ev)
+        val handled = super.dispatchGenericMotionEvent(ev)
+        if (!handled && ev != null && StylusHardwareState.suppressMouseBack) {
+            val action = ev.actionMasked
+            if ((action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) &&
+                ev.actionButton == MotionEvent.BUTTON_SECONDARY
+            ) {
+                return true
+            }
+        }
+        return handled
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && StylusHardwareState.suppressMouseBack) {
+            val isMouseBack = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+                    StylusHardwareState.isMouseSecondaryPressed ||
+                    (SystemClock.uptimeMillis() - StylusHardwareState.lastMouseSecondaryEventUptimeMs) < 180L
+            if (isMouseBack) return true
+        }
+
+        if (event.action == KeyEvent.ACTION_UP &&
+            consumedShortcutKeyCode != KeyEvent.KEYCODE_UNKNOWN &&
+            event.keyCode == consumedShortcutKeyCode
+        ) {
+            consumedShortcutKeyCode = KeyEvent.KEYCODE_UNKNOWN
+            return true
+        }
+
+        val focused = currentFocus
+        val isTextEditorFocused = focused != null && (focused is EditText || focused.onCheckIsTextEditor())
+        if (!isTextEditorFocused) {
+            val handler = KeyboardShortcutHost.activeHandler
+            if (handler != null && handler(event)) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    consumedShortcutKeyCode = event.keyCode
+                }
+                return true
+            }
+        }
+
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1649,6 +1731,7 @@ private fun PdfReaderScreen(
     var isToolbarCollapsed by remember(uriString) { mutableStateOf(false) }
 
     val jumpRequests = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
+    val scrollRequests = remember { MutableSharedFlow<Float>(extraBufferCapacity = 8) }
 
     val pdfResult = remember(pdfUri) { runCatching { PdfController(context, pdfUri) } }
     val controller = pdfResult.getOrNull()
@@ -1747,6 +1830,156 @@ private fun PdfReaderScreen(
 
     fun resetZoom() {
         scale = 1f; offsetX = 0f; offsetY = 0f
+    }
+
+    fun applyCenteredZoom(factor: Float) {
+        val vpW = pageLocator.viewerWidthPx.coerceAtLeast(1f)
+        val vpH = pageLocator.viewerHeightPx.coerceAtLeast(1f)
+        val oldScale = scale
+        val newScale = (oldScale * factor).coerceIn(1f, viewerSettings.maxZoom)
+        if (newScale <= 1.001f) {
+            resetZoom()
+            return
+        }
+        val ratio = newScale / oldScale
+        val cx = vpW * 0.5f
+        val cy = vpH * 0.5f
+        val rawX = offsetX * ratio + cx * (1f - ratio)
+        val rawY = offsetY * ratio + cy * (1f - ratio)
+        scale = newScale
+        offsetX = rawX.coerceIn(-vpW * (newScale - 1f), 0f)
+        offsetY = rawY.coerceIn(-vpH * (newScale - 1f), 0f)
+    }
+
+    val currentKeyHandler by rememberUpdatedState(newValue = { event: KeyEvent ->
+        val hasBlockingDialog = showGoToPageDialog ||
+                showClearPageDialog ||
+                showExportDialog ||
+                showLayerDialog ||
+                cropEditRequest != null ||
+                textEditorRequest != null ||
+                editingColorSlot != null ||
+                editingSizeSlot != null
+        if (hasBlockingDialog) {
+            false
+        } else if (showPageGrid || showSettingsSheet || showOverflowMenu) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ESCAPE && event.repeatCount == 0) {
+                when {
+                    showOverflowMenu -> showOverflowMenu = false
+                    showSettingsSheet -> showSettingsSheet = false
+                    showPageGrid -> showPageGrid = false
+                }
+                true
+            } else false
+        } else if (controller == null || controller.pageCount <= 0) {
+            false
+        } else {
+            val vpH = pageLocator.viewerHeightPx.coerceAtLeast(480f)
+            dispatchDocumentShortcutKey(
+                event = event,
+                onUndo = { if (annotationState.canUndo) annotationState.undo() },
+                onRedo = { if (annotationState.canRedo) annotationState.redo() },
+                onNavLeft = {
+                    if (viewMode == ViewMode.SINGLE_PAGE) {
+                        if (currentPageIndex > 0) {
+                            resetZoom()
+                            jumpRequests.tryEmit(currentPageIndex - 1)
+                        }
+                    } else {
+                        scrollRequests.tryEmit(-vpH * 0.24f)
+                    }
+                },
+                onNavRight = {
+                    if (viewMode == ViewMode.SINGLE_PAGE) {
+                        if (currentPageIndex < controller.pageCount - 1) {
+                            resetZoom()
+                            jumpRequests.tryEmit(currentPageIndex + 1)
+                        }
+                    } else {
+                        scrollRequests.tryEmit(vpH * 0.24f)
+                    }
+                },
+                onNavUp = {
+                    if (viewMode == ViewMode.SINGLE_PAGE) {
+                        if (scale > 1.001f) {
+                            val minY = -vpH * (scale - 1f)
+                            offsetY = (offsetY + vpH * 0.20f).coerceIn(minY, 0f)
+                        } else if (currentPageIndex > 0) {
+                            resetZoom()
+                            jumpRequests.tryEmit(currentPageIndex - 1)
+                        }
+                    } else {
+                        scrollRequests.tryEmit(-vpH * 0.24f)
+                    }
+                },
+                onNavDown = {
+                    if (viewMode == ViewMode.SINGLE_PAGE) {
+                        if (scale > 1.001f) {
+                            val minY = -vpH * (scale - 1f)
+                            offsetY = (offsetY - vpH * 0.20f).coerceIn(minY, 0f)
+                        } else if (currentPageIndex < controller.pageCount - 1) {
+                            resetZoom()
+                            jumpRequests.tryEmit(currentPageIndex + 1)
+                        }
+                    } else {
+                        scrollRequests.tryEmit(vpH * 0.24f)
+                    }
+                },
+                onPageUp = {
+                    if (viewMode == ViewMode.SINGLE_PAGE) {
+                        if (currentPageIndex > 0) {
+                            resetZoom()
+                            jumpRequests.tryEmit(currentPageIndex - 1)
+                        }
+                    } else {
+                        scrollRequests.tryEmit(-vpH * 0.85f)
+                    }
+                },
+                onPageDown = {
+                    if (viewMode == ViewMode.SINGLE_PAGE) {
+                        if (currentPageIndex < controller.pageCount - 1) {
+                            resetZoom()
+                            jumpRequests.tryEmit(currentPageIndex + 1)
+                        }
+                    } else {
+                        scrollRequests.tryEmit(vpH * 0.85f)
+                    }
+                },
+                onZoomIn = { applyCenteredZoom(1.22f) },
+                onZoomOut = { applyCenteredZoom(1f / 1.22f) },
+                onResetZoom = { resetZoom() },
+                onEscape = {
+                    when {
+                        selectedOverlayId != null -> {
+                            selectedOverlayId = null
+                            OverlayGestureState.clearSelectionBounds()
+                            true
+                        }
+                        activeTool != DrawingTool.NONE -> {
+                            activeToolName = DrawingTool.NONE.name
+                            true
+                        }
+                        showControls -> {
+                            onSetShowControls(false)
+                            true
+                        }
+                        else -> true
+                    }
+                }
+            )
+        }
+    })
+
+    DisposableEffect(Unit) {
+        StylusHardwareState.suppressMouseBack = true
+        val wrapper: (KeyEvent) -> Boolean = { ev -> currentKeyHandler(ev) }
+        KeyboardShortcutHost.activeHandler = wrapper
+        onDispose {
+            StylusHardwareState.suppressMouseBack = false
+            if (KeyboardShortcutHost.activeHandler === wrapper) {
+                KeyboardShortcutHost.activeHandler = null
+            }
+        }
     }
 
     val safeToggleControls: () -> Unit = {
@@ -1909,6 +2142,7 @@ private fun PdfReaderScreen(
                             onTransformUpdate = { s, x, y -> scale = s; offsetX = x; offsetY = y },
                             onToggleControls = safeToggleControls,
                             jumpRequests = jumpRequests,
+                            scrollRequests = scrollRequests,
                             onPageChanged = { idx ->
                                 currentPageIndex = idx
                                 onPageChanged(idx, controller.pageCount)
@@ -2713,6 +2947,7 @@ private fun ContinuousPdfViewer(
     onTransformUpdate: (scale: Float, offsetX: Float, offsetY: Float) -> Unit,
     onToggleControls: () -> Unit,
     jumpRequests: SharedFlow<Int>,
+    scrollRequests: SharedFlow<Float>,
     onPageChanged: (Int) -> Unit
 ) {
     val safeStart = initialPageIndex.coerceIn(0, controller.pageCount - 1)
@@ -2737,6 +2972,24 @@ private fun ContinuousPdfViewer(
         jumpRequests.collect { target -> listState.scrollToItem(target.coerceIn(0, controller.pageCount - 1)) }
     }
 
+    LaunchedEffect(scrollRequests) {
+        scrollRequests.collect { deltaPx ->
+            if (deltaPx == 0f) return@collect
+            if (currentScale > 1.001f) {
+                val minY = -containerHeightPx * (currentScale - 1f)
+                val targetY = currentOffsetY - deltaPx
+                val clampedY = targetY.coerceIn(minY, 0f)
+                val overflowY = targetY - clampedY
+                onTransformUpdate(currentScale, currentOffsetX, clampedY)
+                if (overflowY != 0f) {
+                    listState.animateScrollBy(-overflowY / currentScale, tween(110, easing = FastOutSlowInEasing))
+                }
+            } else {
+                listState.animateScrollBy(deltaPx, tween(130, easing = FastOutSlowInEasing))
+            }
+        }
+    }
+
     val visiblePage by remember {
         derivedStateOf {
             val info = listState.layoutInfo
@@ -2759,9 +3012,81 @@ private fun ContinuousPdfViewer(
             .fillMaxSize()
             .onGloballyPositioned { viewerCoords = it }
             .pointerInput(containerWidthPx, containerHeightPx) {
+                awaitPointerEventScope {
+                    val wheelStepPx = 96.dp.toPx()
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type != PointerEventType.Scroll) continue
+                        var scrollX = 0f
+                        var scrollY = 0f
+                        event.changes.forEach { ch ->
+                            scrollX += ch.scrollDelta.x
+                            scrollY += ch.scrollDelta.y
+                        }
+                        if (scrollX == 0f && scrollY == 0f) continue
+
+                        if (event.keyboardModifiers.isCtrlPressed && scrollY != 0f) {
+                            val anchor = event.changes.firstOrNull()?.position
+                                ?: Offset(containerWidthPx * 0.5f, containerHeightPx * 0.5f)
+                            val oldScale = currentScale
+                            val zoomFactor = 1.15f.pow(-scrollY.coerceIn(-3f, 3f))
+                            val newScale = (oldScale * zoomFactor).coerceIn(1f, currentMaxZoom)
+                            if (newScale > 1.001f) {
+                                val ratio = newScale / oldScale
+                                val rawX = currentOffsetX * ratio + anchor.x * (1f - ratio)
+                                val rawY = currentOffsetY * ratio + anchor.y * (1f - ratio)
+                                onTransformUpdate(
+                                    newScale,
+                                    rawX.coerceIn(-containerWidthPx * (newScale - 1f), 0f),
+                                    rawY.coerceIn(-containerHeightPx * (newScale - 1f), 0f)
+                                )
+                            } else {
+                                onTransformUpdate(1f, 0f, 0f)
+                            }
+                            event.changes.forEach { it.consume() }
+                            continue
+                        }
+
+                        val shift = event.keyboardModifiers.isShiftPressed
+                        val deltaX = (if (shift && scrollX == 0f) scrollY else scrollX) * wheelStepPx
+                        val deltaY = (if (shift && scrollX == 0f) 0f else scrollY) * wheelStepPx
+
+                        if (currentScale > 1.001f) {
+                            val minX = -containerWidthPx * (currentScale - 1f)
+                            val minY = -containerHeightPx * (currentScale - 1f)
+                            val clampedX = (currentOffsetX - deltaX).coerceIn(minX, 0f)
+                            val targetY = currentOffsetY - deltaY
+                            val clampedY = targetY.coerceIn(minY, 0f)
+                            val overflowY = targetY - clampedY
+                            onTransformUpdate(currentScale, clampedX, clampedY)
+                            if (overflowY != 0f) listState.dispatchRawDelta(-overflowY / currentScale)
+                        } else if (deltaY != 0f) {
+                            listState.dispatchRawDelta(deltaY)
+                        }
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
+            .pointerInput(containerWidthPx, containerHeightPx) {
                 awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     val firstIsStylus = firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser
+                    val firstIsMouse = firstDown.type == PointerType.Mouse
+                    val firstIsMouseSecondary = firstIsMouse && (
+                            currentEvent.buttons.isSecondaryPressed ||
+                                    StylusHardwareState.isMouseSecondaryPressed
+                            )
+
+                    if (firstIsMouseSecondary) {
+                        if (!currentActiveTool.isInkTool) {
+                            firstDown.consume()
+                            do {
+                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                event.changes.forEach { if (it.type == PointerType.Mouse) it.consume() }
+                            } while (event.changes.any { it.pressed })
+                        }
+                        return@awaitEachGesture
+                    }
 
                     if (firstIsStylus) {
                         stylusTracker.lastStylusMs = System.currentTimeMillis()
@@ -2848,6 +3173,12 @@ private fun ContinuousPdfViewer(
                                 movedBeyondSlop = true
                                 pendingSingleTapJob?.cancel()
                             }
+                        } else if (firstIsMouse) {
+                            val mouseCh = event.changes.firstOrNull { it.id == firstDown.id && it.pressed }
+                            if (mouseCh != null && !movedBeyondSlop && (mouseCh.position - downPos).getDistance() > touchSlop) {
+                                movedBeyondSlop = true
+                                pendingSingleTapJob?.cancel()
+                            }
                         }
                     } while (event.changes.any { it.pressed })
 
@@ -2879,7 +3210,11 @@ private fun ContinuousPdfViewer(
             .pointerInput(containerWidthPx, containerHeightPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Final)
-                    if (down.type != PointerType.Touch) return@awaitEachGesture
+                    val isTouch = down.type == PointerType.Touch
+                    val isMousePrimary = down.type == PointerType.Mouse &&
+                            !currentEvent.buttons.isSecondaryPressed &&
+                            !StylusHardwareState.isMouseSecondaryPressed
+                    if (!isTouch && !isMousePrimary) return@awaitEachGesture
                     if (currentActiveTool.isInkTool && !currentStylusOnly) return@awaitEachGesture
 
                     var moved = false
@@ -2888,14 +3223,19 @@ private fun ContinuousPdfViewer(
 
                     do {
                         val event = awaitPointerEvent(pass = PointerEventPass.Final)
-                        val touches = event.changes.filter { it.pressed && it.type == PointerType.Touch }
-                        if (touches.size != 1) break
-                        val ch = touches[0]
+                        val ch = if (isTouch) {
+                            val touches = event.changes.filter { it.pressed && it.type == PointerType.Touch }
+                            if (touches.size != 1) break
+                            touches[0]
+                        } else {
+                            if (event.buttons.isSecondaryPressed || StylusHardwareState.isMouseSecondaryPressed) break
+                            event.changes.firstOrNull { it.id == down.id && it.pressed } ?: break
+                        }
                         if (ch.isConsumed) break
                         if (!moved && (ch.position - downPos).getDistance() > touchSlop) moved = true
 
+                        val panChange = ch.position - ch.previousPosition
                         if (currentScale > 1.001f) {
-                            val panChange = ch.position - ch.previousPosition
                             if (panChange != Offset.Zero) {
                                 val minX = -containerWidthPx * (currentScale - 1f)
                                 val minY = -containerHeightPx * (currentScale - 1f)
@@ -2907,6 +3247,9 @@ private fun ContinuousPdfViewer(
                                 if (overflowY != 0f) listState.dispatchRawDelta(-overflowY / currentScale)
                                 ch.consume()
                             }
+                        } else if (isMousePrimary && moved && panChange.y != 0f) {
+                            listState.dispatchRawDelta(-panChange.y)
+                            ch.consume()
                         }
                     } while (event.changes.any { it.pressed })
 
@@ -3063,10 +3406,93 @@ private fun SinglePagePdfViewer(
         modifier = Modifier
             .fillMaxSize()
             .onGloballyPositioned { viewerCoords = it }
+            .pointerInput(containerWidthPx, containerHeightPx) {
+                awaitPointerEventScope {
+                    val wheelStepPx = 96.dp.toPx()
+                    var lastWheelPageTurnMs = 0L
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type != PointerEventType.Scroll) continue
+                        var scrollX = 0f
+                        var scrollY = 0f
+                        event.changes.forEach { ch ->
+                            scrollX += ch.scrollDelta.x
+                            scrollY += ch.scrollDelta.y
+                        }
+                        if (scrollX == 0f && scrollY == 0f) continue
+
+                        if (event.keyboardModifiers.isCtrlPressed && scrollY != 0f) {
+                            val anchor = event.changes.firstOrNull()?.position
+                                ?: Offset(containerWidthPx * 0.5f, containerHeightPx * 0.5f)
+                            val oldScale = currentScale
+                            val zoomFactor = 1.15f.pow(-scrollY.coerceIn(-3f, 3f))
+                            val newScale = (oldScale * zoomFactor).coerceIn(1f, currentMaxZoom)
+                            if (newScale > 1.001f) {
+                                val ratio = newScale / oldScale
+                                val rawX = currentOffsetX * ratio + anchor.x * (1f - ratio)
+                                val rawY = currentOffsetY * ratio + anchor.y * (1f - ratio)
+                                onTransformUpdate(
+                                    newScale,
+                                    rawX.coerceIn(-containerWidthPx * (newScale - 1f), 0f),
+                                    rawY.coerceIn(-containerHeightPx * (newScale - 1f), 0f)
+                                )
+                            } else {
+                                onTransformUpdate(1f, 0f, 0f)
+                            }
+                            event.changes.forEach { it.consume() }
+                            continue
+                        }
+
+                        if (currentScale > 1.001f) {
+                            val shift = event.keyboardModifiers.isShiftPressed
+                            val deltaX = (if (shift && scrollX == 0f) scrollY else scrollX) * wheelStepPx
+                            val deltaY = (if (shift && scrollX == 0f) 0f else scrollY) * wheelStepPx
+                            val minX = -containerWidthPx * (currentScale - 1f)
+                            val minY = -containerHeightPx * (currentScale - 1f)
+                            onTransformUpdate(
+                                currentScale,
+                                (currentOffsetX - deltaX).coerceIn(minX, 0f),
+                                (currentOffsetY - deltaY).coerceIn(minY, 0f)
+                            )
+                        } else if (!isVerticalDragging && !isVerticalAnimating && verticalHandoffPage == null) {
+                            val primaryAxis = if (scrollY != 0f) scrollY else scrollX
+                            val now = SystemClock.uptimeMillis()
+                            if (abs(primaryAxis) >= 0.1f && now - lastWheelPageTurnMs >= 180L) {
+                                val target = if (primaryAxis > 0f) {
+                                    (pagerState.currentPage + 1).coerceAtMost(controller.pageCount - 1)
+                                } else {
+                                    (pagerState.currentPage - 1).coerceAtLeast(0)
+                                }
+                                if (target != pagerState.currentPage) {
+                                    lastWheelPageTurnMs = now
+                                    coroutineScope.launch { pagerState.animateScrollToPage(target) }
+                                }
+                            }
+                        }
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
             .pointerInput(containerWidthPx, containerHeightPx, swipeDirection) {
                 awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     val firstIsStylus = firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser
+                    val firstIsMouse = firstDown.type == PointerType.Mouse
+                    val firstIsMouseSecondary = firstIsMouse && (
+                            currentEvent.buttons.isSecondaryPressed ||
+                                    StylusHardwareState.isMouseSecondaryPressed
+                            )
+
+                    if (firstIsMouseSecondary) {
+                        if (!currentActiveTool.isInkTool) {
+                            firstDown.consume()
+                            do {
+                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                event.changes.forEach { if (it.type == PointerType.Mouse) it.consume() }
+                            } while (event.changes.any { it.pressed })
+                        }
+                        return@awaitEachGesture
+                    }
 
                     if (firstIsStylus) {
                         stylusTracker.lastStylusMs = System.currentTimeMillis()
@@ -3126,6 +3552,14 @@ private fun SinglePagePdfViewer(
                         val touchChanges = event.changes.filter { it.pressed && it.type == PointerType.Touch }
                         val pressedCount = touchChanges.size
                         val fingerCountChanged = event.changes.any { it.pressed != it.previousPressed }
+                        val singleDragChange = when {
+                            pressedCount == 1 -> touchChanges[0]
+                            pressedCount == 0 && firstIsMouse &&
+                                    !event.buttons.isSecondaryPressed &&
+                                    !StylusHardwareState.isMouseSecondaryPressed ->
+                                event.changes.firstOrNull { it.id == firstDown.id && it.pressed }
+                            else -> null
+                        }
 
                         if (pressedCount >= 2) {
                             if (!wasMultiTouch) {
@@ -3166,9 +3600,8 @@ private fun SinglePagePdfViewer(
                                 }
                             }
                             event.changes.forEach { it.consume() }
-                        } else if (pressedCount == 1) {
-                            val change = touchChanges[0]
-                            val deltaFromDown = change.position - downPos
+                        } else if (singleDragChange != null) {
+                            val deltaFromDown = singleDragChange.position - downPos
                             if (!movedBeyondSlop && deltaFromDown.getDistance() > touchSlop) {
                                 movedBeyondSlop = true
                                 pendingSingleTapJob?.cancel()
@@ -3188,7 +3621,7 @@ private fun SinglePagePdfViewer(
                                 if (!fingerCountChanged) {
                                     val nowMove = System.currentTimeMillis()
                                     val dt = (nowMove - lastMoveTime).coerceAtLeast(1L)
-                                    val dy = change.position.y - change.previousPosition.y
+                                    val dy = singleDragChange.position.y - singleDragChange.previousPosition.y
                                     if (dy != 0f) {
                                         velocityY = velocityY * 0.35f + (dy * 1000f / dt) * 0.65f
                                         lastMoveTime = nowMove
@@ -3198,7 +3631,7 @@ private fun SinglePagePdfViewer(
                                             (verticalBasePage == controller.pageCount - 1 && verticalAccum < 0f)
                                     verticalDragPx = if (atBoundary) verticalAccum * 0.25f else verticalAccum.coerceIn(-pageStridePx, pageStridePx)
                                 }
-                                change.consume()
+                                singleDragChange.consume()
                             }
                         }
                     } while (event.changes.any { it.pressed })
@@ -3251,7 +3684,11 @@ private fun SinglePagePdfViewer(
             .pointerInput(containerWidthPx, containerHeightPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Final)
-                    if (down.type != PointerType.Touch) return@awaitEachGesture
+                    val isTouch = down.type == PointerType.Touch
+                    val isMousePrimary = down.type == PointerType.Mouse &&
+                            !currentEvent.buttons.isSecondaryPressed &&
+                            !StylusHardwareState.isMouseSecondaryPressed
+                    if (!isTouch && !isMousePrimary) return@awaitEachGesture
                     if (currentActiveTool.isInkTool && !currentStylusOnly) return@awaitEachGesture
 
                     var moved = false
@@ -3260,9 +3697,14 @@ private fun SinglePagePdfViewer(
 
                     do {
                         val event = awaitPointerEvent(pass = PointerEventPass.Final)
-                        val touches = event.changes.filter { it.pressed && it.type == PointerType.Touch }
-                        if (touches.size != 1) break
-                        val ch = touches[0]
+                        val ch = if (isTouch) {
+                            val touches = event.changes.filter { it.pressed && it.type == PointerType.Touch }
+                            if (touches.size != 1) break
+                            touches[0]
+                        } else {
+                            if (event.buttons.isSecondaryPressed || StylusHardwareState.isMouseSecondaryPressed) break
+                            event.changes.firstOrNull { it.id == down.id && it.pressed } ?: break
+                        }
                         if (ch.isConsumed) break
                         if (!moved && (ch.position - downPos).getDistance() > touchSlop) moved = true
 

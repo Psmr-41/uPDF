@@ -8,6 +8,7 @@ import android.graphics.Paint as AndroidPaint
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
+import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -56,8 +57,11 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -89,6 +93,7 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -975,8 +980,88 @@ fun InfiniteNotebookScreen(
         selectedItemId = null
         OverlayGestureState.clearSelectionBounds()
     }
+
+    fun applyNotebookZoom(
+        factor: Float,
+        anchorX: Float = viewportWState * 0.5f,
+        anchorY: Float = viewportHState * 0.5f
+    ) {
+        val vpW = viewportWState.coerceAtLeast(1f)
+        val oldS = scale
+        val newS = (oldS * factor).coerceIn(MIN_NOTEBOOK_SCALE, MAX_NOTEBOOK_SCALE)
+        val ratio = newS / oldS
+        val rawX = offsetX * ratio + anchorX * (1f - ratio)
+        val worldAnchorY = scrollYNorm + anchorY / (vpW * oldS)
+        val newScrollY = worldAnchorY - anchorY / (vpW * newS)
+        scale = newS
+        offsetX = clampOffsetX(rawX, newS, vpW)
+        scrollYNorm = newScrollY.coerceIn(0f, dynamicMaxScrollY)
+    }
+
+    fun scrollNotebookByViewportFraction(fraction: Float) {
+        val vpW = viewportWState.coerceAtLeast(1f)
+        val vpH = viewportHState.coerceAtLeast(480f)
+        val deltaNorm = (vpH * fraction) / (vpW * scale)
+        scrollYNorm = (scrollYNorm + deltaNorm).coerceIn(0f, dynamicMaxScrollY)
+    }
+
+    val currentKeyHandler by rememberUpdatedState(newValue = { event: KeyEvent ->
+        val hasBlockingDialog = textEditReq != null ||
+                editingImageCrop != null ||
+                editingColorSlot != null ||
+                editingSizeSlot != null ||
+                showLayerDialog ||
+                showClearDialog ||
+                showExportDialog
+        if (hasBlockingDialog) {
+            false
+        } else {
+            dispatchDocumentShortcutKey(
+                event = event,
+                onUndo = { undo() },
+                onRedo = { redo() },
+                onNavLeft = { scrollNotebookByViewportFraction(-0.22f) },
+                onNavRight = { scrollNotebookByViewportFraction(0.22f) },
+                onNavUp = { scrollNotebookByViewportFraction(-0.22f) },
+                onNavDown = { scrollNotebookByViewportFraction(0.22f) },
+                onPageUp = { scrollNotebookByViewportFraction(-0.85f) },
+                onPageDown = { scrollNotebookByViewportFraction(0.85f) },
+                onZoomIn = { applyNotebookZoom(1.22f) },
+                onZoomOut = { applyNotebookZoom(1f / 1.22f) },
+                onResetZoom = { scale = 1f; offsetX = 0f },
+                onEscape = {
+                    when {
+                        selectedItemId != null -> {
+                            selectedItemId = null
+                            OverlayGestureState.clearSelectionBounds()
+                            true
+                        }
+                        activeTool == DrawingTool.TEXT || activeTool == DrawingTool.IMAGE -> {
+                            activeToolName = DrawingTool.PEN.name
+                            true
+                        }
+                        isToolbarCollapsed -> {
+                            isToolbarCollapsed = false
+                            true
+                        }
+                        else -> true
+                    }
+                }
+            )
+        }
+    })
+
     DisposableEffect(Unit) {
-        onDispose { OverlayGestureState.clearSelectionBounds() }
+        StylusHardwareState.suppressMouseBack = true
+        val wrapper: (KeyEvent) -> Boolean = { ev -> currentKeyHandler(ev) }
+        KeyboardShortcutHost.activeHandler = wrapper
+        onDispose {
+            StylusHardwareState.suppressMouseBack = false
+            if (KeyboardShortcutHost.activeHandler === wrapper) {
+                KeyboardShortcutHost.activeHandler = null
+            }
+            OverlayGestureState.clearSelectionBounds()
+        }
     }
     BackHandler { onClose() }
 
@@ -1043,9 +1128,69 @@ fun InfiniteNotebookScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(viewportW, viewportH) {
+                        awaitPointerEventScope {
+                            val wheelStepPx = 96.dp.toPx()
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                if (ev.type != PointerEventType.Scroll) continue
+                                var scrollX = 0f
+                                var scrollY = 0f
+                                ev.changes.forEach { ch ->
+                                    scrollX += ch.scrollDelta.x
+                                    scrollY += ch.scrollDelta.y
+                                }
+                                if (scrollX == 0f && scrollY == 0f) continue
+
+                                if (ev.keyboardModifiers.isCtrlPressed && scrollY != 0f) {
+                                    val anchor = ev.changes.firstOrNull()?.position
+                                        ?: Offset(viewportW * 0.5f, viewportH * 0.5f)
+                                    val oldS = currentScale
+                                    val zoomFactor = 1.15f.pow(-scrollY.coerceIn(-3f, 3f))
+                                    val newS = (oldS * zoomFactor).coerceIn(MIN_NOTEBOOK_SCALE, MAX_NOTEBOOK_SCALE)
+                                    val ratio = newS / oldS
+                                    val rawX = currentOffsetX * ratio + anchor.x * (1f - ratio)
+                                    val worldAnchorY = currentScrollYNorm + anchor.y / (sheetW * oldS)
+                                    val newScrollY = worldAnchorY - anchor.y / (sheetW * newS)
+                                    scale = newS
+                                    offsetX = clampOffsetX(rawX, newS, viewportW)
+                                    scrollYNorm = newScrollY.coerceIn(0f, currentMaxScroll)
+                                    ev.changes.forEach { it.consume() }
+                                    continue
+                                }
+
+                                val shift = ev.keyboardModifiers.isShiftPressed
+                                val deltaX = (if (shift && scrollX == 0f) scrollY else scrollX) * wheelStepPx
+                                val deltaY = (if (shift && scrollX == 0f) 0f else scrollY) * wheelStepPx
+                                if (currentScale > 1.001f && deltaX != 0f) {
+                                    offsetX = (currentOffsetX - deltaX).coerceIn(-viewportW * (currentScale - 1f), 0f)
+                                }
+                                if (deltaY != 0f) {
+                                    scrollYNorm = (currentScrollYNorm + deltaY / (sheetW * currentScale))
+                                        .coerceIn(0f, currentMaxScroll)
+                                }
+                                ev.changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                    .pointerInput(viewportW, viewportH) {
                         awaitEachGesture {
                             val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                             val firstIsStylus = firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser
+                            val firstIsMouseSecondary = firstDown.type == PointerType.Mouse && (
+                                    currentEvent.buttons.isSecondaryPressed ||
+                                            StylusHardwareState.isMouseSecondaryPressed
+                                    )
+
+                            if (firstIsMouseSecondary) {
+                                if (!currentTool.isInkTool) {
+                                    firstDown.consume()
+                                    do {
+                                        val ev = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                        ev.changes.forEach { if (it.type == PointerType.Mouse) it.consume() }
+                                    } while (ev.changes.any { it.pressed })
+                                }
+                                return@awaitEachGesture
+                            }
 
                             if (firstIsStylus) {
                                 stylusTracker.lastStylusMs = System.currentTimeMillis()
@@ -1121,7 +1266,11 @@ fun InfiniteNotebookScreen(
                     .pointerInput(sheetW) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Final)
-                            if (down.type != PointerType.Touch) return@awaitEachGesture
+                            val isTouch = down.type == PointerType.Touch
+                            val isMousePrimary = down.type == PointerType.Mouse &&
+                                    !currentEvent.buttons.isSecondaryPressed &&
+                                    !StylusHardwareState.isMouseSecondaryPressed
+                            if (!isTouch && !isMousePrimary) return@awaitEachGesture
                             if (currentTool.isInkTool && !currentStylusOnly) return@awaitEachGesture
 
                             var moved = false
@@ -1129,9 +1278,14 @@ fun InfiniteNotebookScreen(
                             val slop = viewConfiguration.touchSlop
                             do {
                                 val ev = awaitPointerEvent(pass = PointerEventPass.Final)
-                                val touches = ev.changes.filter { it.pressed && it.type == PointerType.Touch }
-                                if (touches.size != 1) break
-                                val ch = touches[0]
+                                val ch = if (isTouch) {
+                                    val touches = ev.changes.filter { it.pressed && it.type == PointerType.Touch }
+                                    if (touches.size != 1) break
+                                    touches[0]
+                                } else {
+                                    if (ev.buttons.isSecondaryPressed || StylusHardwareState.isMouseSecondaryPressed) break
+                                    ev.changes.firstOrNull { it.id == down.id && it.pressed } ?: break
+                                }
                                 if (ch.isConsumed) break
                                 if (!moved && (ch.position - startPos).getDistance() > slop) moved = true
                                 val delta = ch.position - ch.previousPosition
@@ -1242,14 +1396,19 @@ fun InfiniteNotebookScreen(
                                             val firstDown = awaitFirstDown(requireUnconsumed = false)
                                             if (firstDown.isConsumed) return@awaitEachGesture
                                             val isStylus = firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser
-                                            if (currentStylusOnly && !isStylus) return@awaitEachGesture
+                                            val isMouse = firstDown.type == PointerType.Mouse
+                                            val mouseRightHeld = isMouse && (
+                                                    StylusHardwareState.isMouseSecondaryPressed ||
+                                                            currentEvent.buttons.isSecondaryPressed
+                                                    )
+                                            if (currentStylusOnly && !isStylus && !mouseRightHeld) return@awaitEachGesture
 
                                             val stylusButtonHeld = isStylus && (
                                                     StylusHardwareState.isSideButtonPressed ||
                                                             currentEvent.buttons.isSecondaryPressed ||
                                                             currentEvent.buttons.isTertiaryPressed
                                                     )
-                                            val toolNow = if (firstDown.type == PointerType.Eraser || stylusButtonHeld) {
+                                            val toolNow = if (firstDown.type == PointerType.Eraser || stylusButtonHeld || mouseRightHeld) {
                                                 DrawingTool.ERASER
                                             } else currentTool
                                             if (!toolNow.isInkTool) return@awaitEachGesture
@@ -1328,10 +1487,16 @@ fun InfiniteNotebookScreen(
                                                                 cancelled = true
                                                                 break
                                                             }
-                                                            val lateBtn = isStylus && !switchedToEraser && pts.size <= 5 && (
-                                                                    StylusHardwareState.isSideButtonPressed ||
-                                                                            ev.buttons.isSecondaryPressed ||
-                                                                            ev.buttons.isTertiaryPressed
+                                                            val lateBtn = !switchedToEraser && pts.size <= 5 && (
+                                                                    (isStylus && (
+                                                                            StylusHardwareState.isSideButtonPressed ||
+                                                                                    ev.buttons.isSecondaryPressed ||
+                                                                                    ev.buttons.isTertiaryPressed
+                                                                            )) ||
+                                                                            (isMouse && (
+                                                                                    StylusHardwareState.isMouseSecondaryPressed ||
+                                                                                            ev.buttons.isSecondaryPressed
+                                                                                    ))
                                                                     )
                                                             if (lateBtn) {
                                                                 switchedToEraser = true
