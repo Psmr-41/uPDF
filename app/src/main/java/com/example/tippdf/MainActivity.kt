@@ -163,13 +163,86 @@ enum class FitMode(val label: String) {
 
 enum class ViewMode(val label: String) {
     CONTINUOUS("Sürekli"),
-    SINGLE_PAGE("Tek Sayfa");
+    SINGLE_PAGE("Tek Sayfa"),
+    MULTI_PAGE_FIT("Çoklu Sığdır");
 
-    fun toggle(): ViewMode = if (this == CONTINUOUS) SINGLE_PAGE else CONTINUOUS
+    fun toggle(): ViewMode = when (this) {
+        CONTINUOUS -> SINGLE_PAGE
+        SINGLE_PAGE -> MULTI_PAGE_FIT
+        MULTI_PAGE_FIT -> CONTINUOUS
+    }
 
     companion object {
         fun fromName(name: String): ViewMode = entries.firstOrNull { it.name == name } ?: CONTINUOUS
     }
+}
+
+enum class MultiPageLayout(
+    val label: String,
+    val shortLabel: String,
+    val rows: Int,
+    val cols: Int
+) {
+    SIDE_BY_SIDE_2("Yan Yana 2", "1×2", 1, 2),
+    STACKED_2("Alt Alta 2", "2×1", 2, 1),
+    GRID_2X2("2×2 (4 Sayfa)", "2×2", 2, 2);
+
+    fun next(): MultiPageLayout = when (this) {
+        SIDE_BY_SIDE_2 -> STACKED_2
+        STACKED_2 -> GRID_2X2
+        GRID_2X2 -> SIDE_BY_SIDE_2
+    }
+
+    companion object {
+        fun fromName(name: String?): MultiPageLayout = entries.firstOrNull { it.name == name } ?: SIDE_BY_SIDE_2
+    }
+}
+
+private fun buildMultiPageGroups(
+    pageCount: Int,
+    layout: MultiPageLayout,
+    separateCoverPage: Boolean
+): List<List<Int>> {
+    if (pageCount <= 0) return emptyList()
+    val result = ArrayList<List<Int>>()
+    if (layout == MultiPageLayout.SIDE_BY_SIDE_2 && separateCoverPage) {
+        result.add(listOf(0))
+        var idx = 1
+        while (idx < pageCount) {
+            val end = min(idx + 2, pageCount)
+            result.add((idx until end).toList())
+            idx += 2
+        }
+    } else {
+        val perGroup = layout.rows * layout.cols
+        var idx = 0
+        while (idx < pageCount) {
+            val end = min(idx + perGroup, pageCount)
+            result.add((idx until end).toList())
+            idx += perGroup
+        }
+    }
+    return result
+}
+
+private fun findMultiPageGroupIndex(groups: List<List<Int>>, pageIndex: Int): Int {
+    if (groups.isEmpty()) return 0
+    val found = groups.indexOfFirst { pageIndex in it }
+    return if (found >= 0) found else 0
+}
+
+private fun formatMultiPageRangeShort(pages: List<Int>, pageCount: Int): String {
+    if (pages.isEmpty()) return "1 / $pageCount"
+    val first = pages.first() + 1
+    val last = pages.last() + 1
+    return if (first == last) "$first / $pageCount" else "$first–$last / $pageCount"
+}
+
+private fun formatMultiPageRangeCompact(pages: List<Int>, pageCount: Int): String {
+    if (pages.isEmpty()) return "1/$pageCount"
+    val first = pages.first() + 1
+    val last = pages.last() + 1
+    return if (first == last) "$first/$pageCount" else "$first–$last/$pageCount"
 }
 
 enum class SwipeDirection(val label: String) {
@@ -195,6 +268,8 @@ enum class PageGap(val label: String, val dpValue: Dp) {
 data class ViewerSettings(
     val swipeDirection: SwipeDirection = SwipeDirection.BOTH,
     val pageGap: PageGap = PageGap.COMPACT,
+    val multiPageLayout: MultiPageLayout = MultiPageLayout.SIDE_BY_SIDE_2,
+    val separateCoverPage: Boolean = false,
     val keepScreenOn: Boolean = true,
     val immersiveMode: Boolean = true,
     val doubleTapZoom: Boolean = true,
@@ -210,6 +285,8 @@ object ViewerSettingsStore {
         return ViewerSettings(
             swipeDirection = SwipeDirection.fromName(prefs.getString("swipeDirection", null)),
             pageGap = PageGap.fromName(prefs.getString("pageGap", null)),
+            multiPageLayout = MultiPageLayout.fromName(prefs.getString("multiPageLayout", null)),
+            separateCoverPage = prefs.getBoolean("separateCoverPage", false),
             keepScreenOn = prefs.getBoolean("keepScreenOn", true),
             immersiveMode = prefs.getBoolean("immersiveMode", true),
             doubleTapZoom = prefs.getBoolean("doubleTapZoom", true),
@@ -223,6 +300,8 @@ object ViewerSettingsStore {
             .edit()
             .putString("swipeDirection", settings.swipeDirection.name)
             .putString("pageGap", settings.pageGap.name)
+            .putString("multiPageLayout", settings.multiPageLayout.name)
+            .putBoolean("separateCoverPage", settings.separateCoverPage)
             .putBoolean("keepScreenOn", settings.keepScreenOn)
             .putBoolean("immersiveMode", settings.immersiveMode)
             .putBoolean("doubleTapZoom", settings.doubleTapZoom)
@@ -781,7 +860,7 @@ class PdfController(context: Context, uri: Uri) {
     } else 0.707f
 
     private val maxMemoryKb = (Runtime.getRuntime().maxMemory() / 1024).toInt()
-    private val cacheSizeKb = (maxMemoryKb / 5).coerceAtLeast(24 * 1024)
+    private val cacheSizeKb = (maxMemoryKb / 5).coerceIn(24 * 1024, 128 * 1024)
     private val thumbCacheSizeKb = (maxMemoryKb / 12).coerceIn(8 * 1024, 24 * 1024)
 
     private val bitmapCache = object : LruCache<String, Bitmap>(cacheSizeKb) {
@@ -820,12 +899,17 @@ class PdfController(context: Context, uri: Uri) {
         }
 
     private fun renderBasePageLocked(pageIndex: Int, targetWidthPx: Int): Bitmap? {
-        val baseKey = "${pageIndex}_BASE"
-        bitmapCache.get(baseKey)?.let { return it }
         if (isClosed || pageIndex !in 0 until pageCount) return null
+        val baseKey = "${pageIndex}_BASE"
+        val desiredWidth = targetWidthPx.coerceIn(760, 2400)
+        bitmapCache.get(baseKey)?.let { cached ->
+            if (cached.width >= (desiredWidth * 0.82f).roundToInt() || cached.height >= 2780) {
+                return cached
+            }
+        }
         return renderer.openPage(pageIndex).use { page ->
             val aspectRatio = page.height.toFloat() / page.width.toFloat()
-            var width = targetWidthPx.coerceIn(1080, 2400)
+            var width = desiredWidth
             var height = (width * aspectRatio).roundToInt().coerceAtLeast(1)
             if (height > 2800) {
                 height = 2800
@@ -835,6 +919,7 @@ class PdfController(context: Context, uri: Uri) {
             bitmap.eraseColor(AndroidColor.WHITE)
             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
             bitmapCache.put(baseKey, bitmap)
+            bitmapCache.remove("${pageIndex}_ANATOMY_V2")
             bitmap
         }
     }
@@ -843,9 +928,14 @@ class PdfController(context: Context, uri: Uri) {
         withContext(Dispatchers.IO) {
             if (pageIndex !in 0 until pageCount) return@withContext null
             val targetKey = if (preserveImagesDark) "${pageIndex}_ANATOMY_V2" else "${pageIndex}_BASE"
-            bitmapCache.get(targetKey)?.let { return@withContext it }
+            val desiredWidth = targetWidthPx.coerceIn(760, 2400)
+            bitmapCache.get(targetKey)?.let { cached ->
+                if (cached.width >= (desiredWidth * 0.82f).roundToInt() || cached.height >= 2780) {
+                    return@withContext cached
+                }
+            }
 
-            val baseBitmap = synchronized(lock) { renderBasePageLocked(pageIndex, targetWidthPx) } ?: return@withContext null
+            val baseBitmap = synchronized(lock) { renderBasePageLocked(pageIndex, desiredWidth) } ?: return@withContext null
             if (!preserveImagesDark) return@withContext baseBitmap
 
             val processed = applyAnatomyDarkMode(baseBitmap)
@@ -1203,6 +1293,7 @@ fun TipPdfApp(
                     onChangeDarkMode = { darkModeName = darkMode.next().name },
                     onToggleFitMode = { fitModeName = fitMode.toggle().name },
                     onToggleViewMode = { viewModeName = viewMode.toggle().name },
+                    onSelectViewMode = { viewModeName = it.name },
                     onUpdateSettings = { updateSettings(it) },
                     onUpdateDrawingConfig = { updateDrawingConfig(it) },
                     onPickNewPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
@@ -1668,6 +1759,7 @@ private fun PdfReaderScreen(
     onChangeDarkMode: () -> Unit,
     onToggleFitMode: () -> Unit,
     onToggleViewMode: () -> Unit,
+    onSelectViewMode: (ViewMode) -> Unit,
     onUpdateSettings: (ViewerSettings) -> Unit,
     onUpdateDrawingConfig: (DrawingConfig) -> Unit,
     onPickNewPdf: () -> Unit,
@@ -1741,6 +1833,28 @@ private fun PdfReaderScreen(
         mutableIntStateOf(
             if (controller != null && controller.pageCount > 0) initialPageIndex.coerceIn(0, controller.pageCount - 1) else 0
         )
+    }
+
+    val multiPageGroups = remember(controller?.pageCount, viewerSettings.multiPageLayout, viewerSettings.separateCoverPage) {
+        val count = controller?.pageCount ?: 0
+        buildMultiPageGroups(count, viewerSettings.multiPageLayout, viewerSettings.separateCoverPage)
+    }
+    val activeGroupIndex = if (viewMode == ViewMode.MULTI_PAGE_FIT && multiPageGroups.isNotEmpty()) {
+        findMultiPageGroupIndex(multiPageGroups, currentPageIndex)
+    } else 0
+    val activeGroupPages = if (viewMode == ViewMode.MULTI_PAGE_FIT && multiPageGroups.isNotEmpty()) {
+        multiPageGroups[activeGroupIndex]
+    } else listOf(currentPageIndex)
+    val currentActiveGroupPages by rememberUpdatedState(activeGroupPages)
+
+    fun jumpToAdjacentMultiGroup(delta: Int) {
+        if (multiPageGroups.isEmpty()) return
+        val targetGroup = (activeGroupIndex + delta).coerceIn(0, multiPageGroups.lastIndex)
+        if (targetGroup != activeGroupIndex) {
+            val targetPage = multiPageGroups[targetGroup].first()
+            scale = 1f; offsetX = 0f; offsetY = 0f
+            jumpRequests.tryEmit(targetPage)
+        }
     }
 
     val overlayImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -1880,69 +1994,95 @@ private fun PdfReaderScreen(
                 onUndo = { if (annotationState.canUndo) annotationState.undo() },
                 onRedo = { if (annotationState.canRedo) annotationState.redo() },
                 onNavLeft = {
-                    if (viewMode == ViewMode.SINGLE_PAGE) {
-                        if (currentPageIndex > 0) {
-                            resetZoom()
-                            jumpRequests.tryEmit(currentPageIndex - 1)
+                    when (viewMode) {
+                        ViewMode.SINGLE_PAGE -> {
+                            if (currentPageIndex > 0) {
+                                resetZoom()
+                                jumpRequests.tryEmit(currentPageIndex - 1)
+                            }
                         }
-                    } else {
-                        scrollRequests.tryEmit(-vpH * 0.24f)
+                        ViewMode.MULTI_PAGE_FIT -> jumpToAdjacentMultiGroup(-1)
+                        ViewMode.CONTINUOUS -> scrollRequests.tryEmit(-vpH * 0.24f)
                     }
                 },
                 onNavRight = {
-                    if (viewMode == ViewMode.SINGLE_PAGE) {
-                        if (currentPageIndex < controller.pageCount - 1) {
-                            resetZoom()
-                            jumpRequests.tryEmit(currentPageIndex + 1)
+                    when (viewMode) {
+                        ViewMode.SINGLE_PAGE -> {
+                            if (currentPageIndex < controller.pageCount - 1) {
+                                resetZoom()
+                                jumpRequests.tryEmit(currentPageIndex + 1)
+                            }
                         }
-                    } else {
-                        scrollRequests.tryEmit(vpH * 0.24f)
+                        ViewMode.MULTI_PAGE_FIT -> jumpToAdjacentMultiGroup(1)
+                        ViewMode.CONTINUOUS -> scrollRequests.tryEmit(vpH * 0.24f)
                     }
                 },
                 onNavUp = {
-                    if (viewMode == ViewMode.SINGLE_PAGE) {
-                        if (scale > 1.001f) {
-                            val minY = -vpH * (scale - 1f)
-                            offsetY = (offsetY + vpH * 0.20f).coerceIn(minY, 0f)
-                        } else if (currentPageIndex > 0) {
-                            resetZoom()
-                            jumpRequests.tryEmit(currentPageIndex - 1)
+                    when (viewMode) {
+                        ViewMode.SINGLE_PAGE -> {
+                            if (scale > 1.001f) {
+                                val minY = -vpH * (scale - 1f)
+                                offsetY = (offsetY + vpH * 0.20f).coerceIn(minY, 0f)
+                            } else if (currentPageIndex > 0) {
+                                resetZoom()
+                                jumpRequests.tryEmit(currentPageIndex - 1)
+                            }
                         }
-                    } else {
-                        scrollRequests.tryEmit(-vpH * 0.24f)
+                        ViewMode.MULTI_PAGE_FIT -> {
+                            if (scale > 1.001f) {
+                                val minY = -vpH * (scale - 1f)
+                                offsetY = (offsetY + vpH * 0.20f).coerceIn(minY, 0f)
+                            } else {
+                                jumpToAdjacentMultiGroup(-1)
+                            }
+                        }
+                        ViewMode.CONTINUOUS -> scrollRequests.tryEmit(-vpH * 0.24f)
                     }
                 },
                 onNavDown = {
-                    if (viewMode == ViewMode.SINGLE_PAGE) {
-                        if (scale > 1.001f) {
-                            val minY = -vpH * (scale - 1f)
-                            offsetY = (offsetY - vpH * 0.20f).coerceIn(minY, 0f)
-                        } else if (currentPageIndex < controller.pageCount - 1) {
-                            resetZoom()
-                            jumpRequests.tryEmit(currentPageIndex + 1)
+                    when (viewMode) {
+                        ViewMode.SINGLE_PAGE -> {
+                            if (scale > 1.001f) {
+                                val minY = -vpH * (scale - 1f)
+                                offsetY = (offsetY - vpH * 0.20f).coerceIn(minY, 0f)
+                            } else if (currentPageIndex < controller.pageCount - 1) {
+                                resetZoom()
+                                jumpRequests.tryEmit(currentPageIndex + 1)
+                            }
                         }
-                    } else {
-                        scrollRequests.tryEmit(vpH * 0.24f)
+                        ViewMode.MULTI_PAGE_FIT -> {
+                            if (scale > 1.001f) {
+                                val minY = -vpH * (scale - 1f)
+                                offsetY = (offsetY - vpH * 0.20f).coerceIn(minY, 0f)
+                            } else {
+                                jumpToAdjacentMultiGroup(1)
+                            }
+                        }
+                        ViewMode.CONTINUOUS -> scrollRequests.tryEmit(vpH * 0.24f)
                     }
                 },
                 onPageUp = {
-                    if (viewMode == ViewMode.SINGLE_PAGE) {
-                        if (currentPageIndex > 0) {
-                            resetZoom()
-                            jumpRequests.tryEmit(currentPageIndex - 1)
+                    when (viewMode) {
+                        ViewMode.SINGLE_PAGE -> {
+                            if (currentPageIndex > 0) {
+                                resetZoom()
+                                jumpRequests.tryEmit(currentPageIndex - 1)
+                            }
                         }
-                    } else {
-                        scrollRequests.tryEmit(-vpH * 0.85f)
+                        ViewMode.MULTI_PAGE_FIT -> jumpToAdjacentMultiGroup(-1)
+                        ViewMode.CONTINUOUS -> scrollRequests.tryEmit(-vpH * 0.85f)
                     }
                 },
                 onPageDown = {
-                    if (viewMode == ViewMode.SINGLE_PAGE) {
-                        if (currentPageIndex < controller.pageCount - 1) {
-                            resetZoom()
-                            jumpRequests.tryEmit(currentPageIndex + 1)
+                    when (viewMode) {
+                        ViewMode.SINGLE_PAGE -> {
+                            if (currentPageIndex < controller.pageCount - 1) {
+                                resetZoom()
+                                jumpRequests.tryEmit(currentPageIndex + 1)
+                            }
                         }
-                    } else {
-                        scrollRequests.tryEmit(vpH * 0.85f)
+                        ViewMode.MULTI_PAGE_FIT -> jumpToAdjacentMultiGroup(1)
+                        ViewMode.CONTINUOUS -> scrollRequests.tryEmit(vpH * 0.85f)
                     }
                 },
                 onZoomIn = { applyCenteredZoom(1.22f) },
@@ -2031,7 +2171,9 @@ private fun PdfReaderScreen(
             },
             onMoveImageToPage = { fromPage, toPage, moved ->
                 annotationState.moveImageNoteToPage(fromPage, toPage, moved)
-                if (currentViewMode == ViewMode.SINGLE_PAGE) {
+                if (currentViewMode == ViewMode.SINGLE_PAGE ||
+                    (currentViewMode == ViewMode.MULTI_PAGE_FIT && toPage !in currentActiveGroupPages)
+                ) {
                     resetZoom()
                     jumpRequests.tryEmit(toPage)
                 }
@@ -2039,7 +2181,9 @@ private fun PdfReaderScreen(
             },
             onMoveTextToPage = { fromPage, toPage, moved ->
                 annotationState.moveTextNoteToPage(fromPage, toPage, moved)
-                if (currentViewMode == ViewMode.SINGLE_PAGE) {
+                if (currentViewMode == ViewMode.SINGLE_PAGE ||
+                    (currentViewMode == ViewMode.MULTI_PAGE_FIT && toPage !in currentActiveGroupPages)
+                ) {
                     resetZoom()
                     jumpRequests.tryEmit(toPage)
                 }
@@ -2047,7 +2191,9 @@ private fun PdfReaderScreen(
             },
             onMoveTapeToPage = { fromPage, toPage, moved ->
                 annotationState.moveStudyTapeToPage(fromPage, toPage, moved)
-                if (currentViewMode == ViewMode.SINGLE_PAGE) {
+                if (currentViewMode == ViewMode.SINGLE_PAGE ||
+                    (currentViewMode == ViewMode.MULTI_PAGE_FIT && toPage !in currentActiveGroupPages)
+                ) {
                     resetZoom()
                     jumpRequests.tryEmit(toPage)
                 }
@@ -2056,7 +2202,7 @@ private fun PdfReaderScreen(
         )
     }
 
-    LaunchedEffect(viewMode, viewerSettings.swipeDirection) {
+    LaunchedEffect(viewMode, viewerSettings.swipeDirection, viewerSettings.multiPageLayout, viewerSettings.separateCoverPage) {
         pageLocator.pageCoords.clear()
         resetZoom()
     }
@@ -2191,6 +2337,47 @@ private fun PdfReaderScreen(
                             )
                         }
                     }
+
+                    ViewMode.MULTI_PAGE_FIT -> {
+                        key(viewerSettings.multiPageLayout, viewerSettings.separateCoverPage) {
+                            MultiPageFitViewer(
+                                controller = controller,
+                                annotationState = annotationState,
+                                stylusTracker = stylusTracker,
+                                pageLocator = pageLocator,
+                                activeTool = activeTool,
+                                drawingConfig = drawingConfig,
+                                stylusOnly = stylusOnly,
+                                penColorArgb = penColorArgb,
+                                highlighterColorArgb = highlighterColorArgb,
+                                penWidthNorm = penWidthNorm,
+                                highlighterWidthNorm = highlighterWidthNorm,
+                                selectedOverlayId = selectedOverlayId,
+                                revealedTapeIds = revealedTapeIds,
+                                overlayCallbacks = overlayCallbacks,
+                                initialPageIndex = currentPageIndex,
+                                containerWidthDp = containerWidthDp,
+                                containerHeightDp = containerHeightDp,
+                                containerWidthPx = containerWidthPx,
+                                containerHeightPx = containerHeightPx,
+                                darkMode = darkMode,
+                                layout = viewerSettings.multiPageLayout,
+                                separateCoverPage = viewerSettings.separateCoverPage,
+                                doubleTapZoom = viewerSettings.doubleTapZoom,
+                                maxZoom = viewerSettings.maxZoom,
+                                scale = scale,
+                                offsetX = offsetX,
+                                offsetY = offsetY,
+                                onTransformUpdate = { s, x, y -> scale = s; offsetX = x; offsetY = y },
+                                onToggleControls = safeToggleControls,
+                                jumpRequests = jumpRequests,
+                                onPageChanged = { idx ->
+                                    currentPageIndex = idx
+                                    onPageChanged(idx, controller.pageCount)
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2220,7 +2407,12 @@ private fun PdfReaderScreen(
                     Column {
                         Text(title.ifBlank { "uPDF" }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (controller != null && controller.pageCount > 0) {
-                            Text("Sayfa ${currentPageIndex + 1} / ${controller.pageCount}", fontSize = 11.sp, color = Color(0xFFB4B4BE), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val pageSubtitle = if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                                "Sayfa ${formatMultiPageRangeShort(activeGroupPages, controller.pageCount)}"
+                            } else {
+                                "Sayfa ${currentPageIndex + 1} / ${controller.pageCount}"
+                            }
+                            Text(pageSubtitle, fontSize = 11.sp, color = Color(0xFFB4B4BE), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 },
@@ -2273,6 +2465,31 @@ private fun PdfReaderScreen(
                                             }
                                         )
                                     }
+                                    if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                                        DropdownMenuItem(
+                                            text = { Text("Düzen: ${viewerSettings.multiPageLayout.label}", color = Color.White) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                resetZoom()
+                                                onUpdateSettings(viewerSettings.copy(multiPageLayout = viewerSettings.multiPageLayout.next()))
+                                            }
+                                        )
+                                        if (viewerSettings.multiPageLayout == MultiPageLayout.SIDE_BY_SIDE_2) {
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        "Kapak Sayfası Ayrı: ${if (viewerSettings.separateCoverPage) "Açık" else "Kapalı"}",
+                                                        color = Color.White
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showOverflowMenu = false
+                                                    resetZoom()
+                                                    onUpdateSettings(viewerSettings.copy(separateCoverPage = !viewerSettings.separateCoverPage))
+                                                }
+                                            )
+                                        }
+                                    }
                                     DropdownMenuItem(
                                         text = { Text("Tema: ${darkMode.label}", color = Color.White) },
                                         onClick = {
@@ -2311,6 +2528,17 @@ private fun PdfReaderScreen(
                             TextButton(onClick = { resetZoom(); onToggleViewMode() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(viewMode.label) }
                             if (viewMode == ViewMode.CONTINUOUS) {
                                 TextButton(onClick = { resetZoom(); onToggleFitMode() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(fitMode.label) }
+                            }
+                            if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                                TextButton(
+                                    onClick = {
+                                        resetZoom()
+                                        onUpdateSettings(viewerSettings.copy(multiPageLayout = viewerSettings.multiPageLayout.next()))
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp)
+                                ) {
+                                    Text(viewerSettings.multiPageLayout.shortLabel, fontWeight = FontWeight.SemiBold)
+                                }
                             }
                             TextButton(onClick = onChangeDarkMode, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(darkMode.label) }
                             if (scale > 1.05f) {
@@ -2357,7 +2585,7 @@ private fun PdfReaderScreen(
                     isTapeSelected = selectedTapeEntry != null,
                     canUndo = annotationState.canUndo,
                     canRedo = annotationState.canRedo,
-                    hasStrokesOnCurrentPage = annotationState.hasStrokes(currentPageIndex),
+                    hasStrokesOnCurrentPage = activeGroupPages.any { annotationState.hasStrokes(it) },
                     hasAnyAnnotations = annotationState.hasAnyAnnotations(),
                     hasAnyTapes = hasAnyTapes,
                     allTapesRevealed = allTapesRevealed,
@@ -2437,9 +2665,28 @@ private fun PdfReaderScreen(
                     onUndo = { annotationState.undo() },
                     onRedo = { annotationState.redo() },
                     onRequestClearPage = { showClearPageDialog = true },
-                    onPrevPage = { if (currentPageIndex > 0) { resetZoom(); jumpRequests.tryEmit(currentPageIndex - 1) } },
-                    onNextPage = { if (currentPageIndex < controller.pageCount - 1) { resetZoom(); jumpRequests.tryEmit(currentPageIndex + 1) } },
+                    onPrevPage = {
+                        if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                            jumpToAdjacentMultiGroup(-1)
+                        } else if (currentPageIndex > 0) {
+                            resetZoom()
+                            jumpRequests.tryEmit(currentPageIndex - 1)
+                        }
+                    },
+                    onNextPage = {
+                        if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                            jumpToAdjacentMultiGroup(1)
+                        } else if (currentPageIndex < controller.pageCount - 1) {
+                            resetZoom()
+                            jumpRequests.tryEmit(currentPageIndex + 1)
+                        }
+                    },
                     onExitDrawing = { activeToolName = DrawingTool.NONE.name },
+                    pageLabelOverride = if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                        formatMultiPageRangeCompact(activeGroupPages, controller.pageCount)
+                    } else null,
+                    canPrevPage = if (viewMode == ViewMode.MULTI_PAGE_FIT) activeGroupIndex > 0 else currentPageIndex > 0,
+                    canNextPage = if (viewMode == ViewMode.MULTI_PAGE_FIT) activeGroupIndex < multiPageGroups.lastIndex else currentPageIndex < controller.pageCount - 1,
                     onCollapse = { isToolbarCollapsed = true }
                 )
             }
@@ -2471,7 +2718,18 @@ private fun PdfReaderScreen(
                     currentPageIndex = currentPageIndex,
                     pageCount = controller.pageCount,
                     onJumpToPage = { target -> resetZoom(); jumpRequests.tryEmit(target) },
-                    onOpenGoToPageDialog = { showGoToPageDialog = true }
+                    onOpenGoToPageDialog = { showGoToPageDialog = true },
+                    pageLabelOverride = if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                        formatMultiPageRangeCompact(activeGroupPages, controller.pageCount)
+                    } else null,
+                    canPrevStep = if (viewMode == ViewMode.MULTI_PAGE_FIT) activeGroupIndex > 0 else currentPageIndex > 0,
+                    canNextStep = if (viewMode == ViewMode.MULTI_PAGE_FIT) activeGroupIndex < multiPageGroups.lastIndex else currentPageIndex < controller.pageCount - 1,
+                    onPrevStep = if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                        { jumpToAdjacentMultiGroup(-1) }
+                    } else null,
+                    onNextStep = if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                        { jumpToAdjacentMultiGroup(1) }
+                    } else null
                 )
             }
         }
@@ -2480,13 +2738,18 @@ private fun PdfReaderScreen(
         if (controller != null && controller.pageCount > 0 && !showControls && !showPageGrid &&
             activeTool == DrawingTool.NONE && viewerSettings.showCornerPageBadge
         ) {
+            val badgeText = if (viewMode == ViewMode.MULTI_PAGE_FIT) {
+                formatMultiPageRangeShort(activeGroupPages, controller.pageCount)
+            } else {
+                "${currentPageIndex + 1} / ${controller.pageCount}"
+            }
             Surface(
                 color = Color.Black.copy(alpha = 0.62f),
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp).clip(RoundedCornerShape(16.dp)).clickable { showGoToPageDialog = true }
             ) {
-                Text("${currentPageIndex + 1} / ${controller.pageCount}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
+                Text(badgeText, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp))
             }
         }
 
@@ -2502,6 +2765,7 @@ private fun PdfReaderScreen(
                     controller = controller,
                     annotationState = annotationState,
                     currentPageIndex = currentPageIndex,
+                    highlightedPages = activeGroupPages.toSet(),
                     darkMode = darkMode,
                     onSelectPage = { target -> showPageGrid = false; resetZoom(); jumpRequests.tryEmit(target) },
                     onClose = { showPageGrid = false }
@@ -2605,13 +2869,22 @@ private fun PdfReaderScreen(
         }
 
         if (showClearPageDialog) {
+            val pagesToClear = activeGroupPages.filter { annotationState.hasStrokes(it) }.ifEmpty { listOf(currentPageIndex) }
+            val clearPrompt = if (pagesToClear.size > 1) {
+                "${pagesToClear.first() + 1}–${pagesToClear.last() + 1}. sayfalardaki tüm çizim, metin, görsel ve bantları temizlemek istiyor musun? (Geri Al ile kurtarabilirsin)"
+            } else {
+                "${pagesToClear.first() + 1}. sayfadaki tüm çizim, metin, görsel ve bantları temizlemek istiyor musun? (Geri Al ile kurtarabilirsin)"
+            }
             AlertDialog(
                 onDismissRequest = { showClearPageDialog = false },
-                title = { Text("Sayfadaki Notları Temizle") },
-                text = { Text("${currentPageIndex + 1}. sayfadaki tüm çizim, metin, görsel ve bantları temizlemek istiyor musun? (Geri Al ile kurtarabilirsin)") },
+                title = { Text(if (pagesToClear.size > 1) "Ekrandaki Notları Temizle" else "Sayfadaki Notları Temizle") },
+                text = { Text(clearPrompt) },
                 confirmButton = {
                     Button(
-                        onClick = { annotationState.clearPage(currentPageIndex); showClearPageDialog = false },
+                        onClick = {
+                            pagesToClear.forEach { annotationState.clearPage(it) }
+                            showClearPageDialog = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
                     ) { Text("Temizle", color = Color.White) }
                 },
@@ -2620,7 +2893,16 @@ private fun PdfReaderScreen(
         }
 
         if (showSettingsSheet) {
-            ViewerSettingsSheet(viewerSettings, onUpdateSettings) { showSettingsSheet = false }
+            ViewerSettingsSheet(
+                viewMode = viewMode,
+                settings = viewerSettings,
+                onSelectViewMode = { mode ->
+                    resetZoom()
+                    onSelectViewMode(mode)
+                },
+                onUpdate = onUpdateSettings,
+                onDismiss = { showSettingsSheet = false }
+            )
         }
     }
 }
@@ -2631,6 +2913,7 @@ private fun PageGridOverlay(
     controller: PdfController,
     annotationState: PdfAnnotationState,
     currentPageIndex: Int,
+    highlightedPages: Set<Int> = setOf(currentPageIndex),
     darkMode: DarkMode,
     onSelectPage: (Int) -> Unit,
     onClose: () -> Unit
@@ -2664,7 +2947,14 @@ private fun PageGridOverlay(
                     title = {
                         Column {
                             Text("Çoklu Sayfa Görünümü", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                            Text("${controller.pageCount} sayfa • Şu an ${currentPageIndex + 1}. sayfadasın", fontSize = 11.sp, color = Color(0xFF9E9EA8))
+                            val gridSubtitle = if (highlightedPages.size > 1) {
+                                val lo = highlightedPages.min() + 1
+                                val hi = highlightedPages.max() + 1
+                                "${controller.pageCount} sayfa • Şu an $lo–$hi. sayfalardasın"
+                            } else {
+                                "${controller.pageCount} sayfa • Şu an ${currentPageIndex + 1}. sayfadasın"
+                            }
+                            Text(gridSubtitle, fontSize = 11.sp, color = Color(0xFF9E9EA8))
                         }
                     },
                     actions = {
@@ -2692,7 +2982,7 @@ private fun PageGridOverlay(
                 modifier = Modifier.fillMaxSize().padding(innerPadding)
             ) {
                 items(controller.pageCount) { pageIndex ->
-                    PageGridThumbnailCell(controller, pageIndex, pageIndex == currentPageIndex, annotationState.hasStrokes(pageIndex), thumbColorFilter) {
+                    PageGridThumbnailCell(controller, pageIndex, pageIndex in highlightedPages, annotationState.hasStrokes(pageIndex), thumbColorFilter) {
                         onSelectPage(pageIndex)
                     }
                 }
@@ -2744,7 +3034,13 @@ private fun PageGridThumbnailCell(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ViewerSettingsSheet(settings: ViewerSettings, onUpdate: (ViewerSettings) -> Unit, onDismiss: () -> Unit) {
+private fun ViewerSettingsSheet(
+    viewMode: ViewMode,
+    settings: ViewerSettings,
+    onSelectViewMode: (ViewMode) -> Unit,
+    onUpdate: (ViewerSettings) -> Unit,
+    onDismiss: () -> Unit
+) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = Color(0xFF1B1C21), contentColor = Color.White) {
         Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
@@ -2758,47 +3054,49 @@ private fun ViewerSettingsSheet(settings: ViewerSettings, onUpdate: (ViewerSetti
             Spacer(modifier = Modifier.height(18.dp))
 
             val isCompactWidth = LocalConfiguration.current.screenWidthDp < COMPACT_SCREEN_WIDTH_DP
+
+            SettingsSectionTitle("Görüntüleme Modu", "Sürekli akış, tek sayfa veya ekrana çoklu sığdırma")
+            Spacer(modifier = Modifier.height(8.dp))
+            SettingsOptionRow(
+                options = ViewMode.entries,
+                selected = viewMode,
+                labelOf = { it.label },
+                isCompactWidth = isCompactWidth,
+                onSelect = onSelectViewMode
+            )
+            SettingsDivider()
+
+            SettingsSectionTitle("Çoklu Sayfa Sığdırma Düzeni", "Çoklu Sığdır modunda ekrana aynı anda sığacak sayfalar")
+            Spacer(modifier = Modifier.height(8.dp))
+            SettingsOptionRow(
+                options = MultiPageLayout.entries,
+                selected = settings.multiPageLayout,
+                labelOf = { it.label },
+                isCompactWidth = isCompactWidth,
+                onSelect = { chosen ->
+                    onUpdate(settings.copy(multiPageLayout = chosen))
+                    if (viewMode != ViewMode.MULTI_PAGE_FIT) onSelectViewMode(ViewMode.MULTI_PAGE_FIT)
+                }
+            )
+            if (settings.multiPageLayout == MultiPageLayout.SIDE_BY_SIDE_2) {
+                Spacer(modifier = Modifier.height(4.dp))
+                SettingsSwitchRow(
+                    title = "Kapak Sayfası Ayrı (1 | 2–3 | 4–5)",
+                    subtitle = "Yan Yana 2 modunda ilk sayfayı tek başına göster",
+                    checked = settings.separateCoverPage
+                ) { onUpdate(settings.copy(separateCoverPage = it)) }
+            }
+            SettingsDivider()
+
             SettingsSectionTitle("Tek Sayfa Geçiş Yönü", "Tek Sayfa modunda slayt değiştirme ekseni")
             Spacer(modifier = Modifier.height(8.dp))
-            if (isCompactWidth) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SwipeDirection.entries.forEach { dir ->
-                        val selected = settings.swipeDirection == dir
-                        Surface(
-                            onClick = { onUpdate(settings.copy(swipeDirection = dir)) },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                            border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
-                            modifier = Modifier.weight(1f).fillMaxHeight()
-                        ) {
-                            Box(
-                                modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 10.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = dir.label,
-                                    fontSize = 12.sp,
-                                    lineHeight = 14.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-            } else {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SwipeDirection.entries.forEach { dir ->
-                        FilterChip(selected = settings.swipeDirection == dir, onClick = { onUpdate(settings.copy(swipeDirection = dir)) }, label = { Text(dir.label, fontSize = 13.sp, maxLines = 1) }, modifier = Modifier.weight(1f))
-                    }
-                }
-            }
+            SettingsOptionRow(
+                options = SwipeDirection.entries,
+                selected = settings.swipeDirection,
+                labelOf = { it.label },
+                isCompactWidth = isCompactWidth,
+                onSelect = { onUpdate(settings.copy(swipeDirection = it)) }
+            )
             SettingsDivider()
 
             SettingsSectionTitle("Sayfalar Arası Boşluk", "Sürekli kaydırma modundaki sayfa aralığı")
@@ -2823,6 +3121,60 @@ private fun ViewerSettingsSheet(settings: ViewerSettings, onUpdate: (ViewerSetti
             SettingsSwitchRow("Ekranı Açık Tut", "Ders çalışırken tablet ekranı otomatik kapanmasın", settings.keepScreenOn) { onUpdate(settings.copy(keepScreenOn = it)) }
             SettingsSwitchRow("Tam Ekran (Sistem Çubuklarını Gizle)", "Menü kapalıyken alt ve üst sistem çubuklarını otomatik gizle", settings.immersiveMode) { onUpdate(settings.copy(immersiveMode = it)) }
             SettingsSwitchRow("Köşe Sayfa Göstergesi", "Menü gizliyken sağ altta tıklanabilir sayfa numarasını göster", settings.showCornerPageBadge) { onUpdate(settings.copy(showCornerPageBadge = it)) }
+        }
+    }
+}
+
+@Composable
+private fun <T> SettingsOptionRow(
+    options: List<T>,
+    selected: T,
+    labelOf: (T) -> String,
+    isCompactWidth: Boolean,
+    onSelect: (T) -> Unit
+) {
+    if (isCompactWidth) {
+        Row(
+            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            options.forEach { option ->
+                val isSelected = option == selected
+                Surface(
+                    onClick = { onSelect(option) },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+                    border = if (isSelected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = labelOf(option),
+                            fontSize = 12.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            options.forEach { option ->
+                FilterChip(
+                    selected = option == selected,
+                    onClick = { onSelect(option) },
+                    label = { Text(labelOf(option), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
     }
 }
@@ -2886,7 +3238,17 @@ private fun GoToPageDialog(currentPage: Int, pageCount: Int, onDismiss: () -> Un
 }
 
 @Composable
-private fun PageScrubberBar(currentPageIndex: Int, pageCount: Int, onJumpToPage: (Int) -> Unit, onOpenGoToPageDialog: () -> Unit) {
+private fun PageScrubberBar(
+    currentPageIndex: Int,
+    pageCount: Int,
+    onJumpToPage: (Int) -> Unit,
+    onOpenGoToPageDialog: () -> Unit,
+    pageLabelOverride: String? = null,
+    canPrevStep: Boolean = currentPageIndex > 0,
+    canNextStep: Boolean = currentPageIndex < pageCount - 1,
+    onPrevStep: (() -> Unit)? = null,
+    onNextStep: (() -> Unit)? = null
+) {
     var isDragging by remember { mutableStateOf(false) }
     var sliderPos by remember { mutableFloatStateOf(currentPageIndex.toFloat()) }
     LaunchedEffect(currentPageIndex, isDragging) { if (!isDragging) sliderPos = currentPageIndex.toFloat() }
@@ -2894,7 +3256,13 @@ private fun PageScrubberBar(currentPageIndex: Int, pageCount: Int, onJumpToPage:
 
     Surface(color = Color(0xEB1C1C1E), modifier = Modifier.fillMaxWidth()) {
         Row(modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { if (currentPageIndex > 0) onJumpToPage(currentPageIndex - 1) }, enabled = currentPageIndex > 0) { Text("‹", fontSize = 22.sp) }
+            TextButton(
+                onClick = {
+                    if (onPrevStep != null) onPrevStep()
+                    else if (currentPageIndex > 0) onJumpToPage(currentPageIndex - 1)
+                },
+                enabled = canPrevStep
+            ) { Text("‹", fontSize = 22.sp) }
             Slider(
                 value = sliderPos.coerceIn(0f, (pageCount - 1).toFloat()),
                 onValueChange = { isDragging = true; sliderPos = it },
@@ -2907,9 +3275,16 @@ private fun PageScrubberBar(currentPageIndex: Int, pageCount: Int, onJumpToPage:
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.padding(horizontal = 4.dp).clip(RoundedCornerShape(10.dp)).clickable(onClick = onOpenGoToPageDialog)
             ) {
-                Text("${displayedPage + 1}/$pageCount", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+                val pillText = if (!isDragging && pageLabelOverride != null) pageLabelOverride else "${displayedPage + 1}/$pageCount"
+                Text(pillText, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
             }
-            TextButton(onClick = { if (currentPageIndex < pageCount - 1) onJumpToPage(currentPageIndex + 1) }, enabled = currentPageIndex < pageCount - 1) { Text("›", fontSize = 22.sp) }
+            TextButton(
+                onClick = {
+                    if (onNextStep != null) onNextStep()
+                    else if (currentPageIndex < pageCount - 1) onJumpToPage(currentPageIndex + 1)
+                },
+                enabled = canNextStep
+            ) { Text("›", fontSize = 22.sp) }
         }
     }
 }
@@ -3804,6 +4179,488 @@ private fun SinglePagePdfViewer(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MultiPageFitViewer(
+    controller: PdfController,
+    annotationState: PdfAnnotationState,
+    stylusTracker: StylusTracker,
+    pageLocator: ViewportPageLocator,
+    activeTool: DrawingTool,
+    drawingConfig: DrawingConfig,
+    stylusOnly: Boolean,
+    penColorArgb: Int,
+    highlighterColorArgb: Int,
+    penWidthNorm: Float,
+    highlighterWidthNorm: Float,
+    selectedOverlayId: Long?,
+    revealedTapeIds: Set<Long>,
+    overlayCallbacks: OverlayCallbacks,
+    initialPageIndex: Int,
+    containerWidthDp: Dp,
+    containerHeightDp: Dp,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    darkMode: DarkMode,
+    layout: MultiPageLayout,
+    separateCoverPage: Boolean,
+    doubleTapZoom: Boolean,
+    maxZoom: Float,
+    scale: Float,
+    offsetX: Float,
+    offsetY: Float,
+    onTransformUpdate: (scale: Float, offsetX: Float, offsetY: Float) -> Unit,
+    onToggleControls: () -> Unit,
+    jumpRequests: SharedFlow<Int>,
+    onPageChanged: (Int) -> Unit
+) {
+    val groups = remember(controller.pageCount, layout, separateCoverPage) {
+        buildMultiPageGroups(controller.pageCount, layout, separateCoverPage)
+    }
+    val safeGroupStart = findMultiPageGroupIndex(groups, initialPageIndex.coerceIn(0, (controller.pageCount - 1).coerceAtLeast(0)))
+    val pagerState = rememberPagerState(initialPage = safeGroupStart, pageCount = { groups.size.coerceAtLeast(1) })
+    val coroutineScope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    var viewerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    val currentScale by rememberUpdatedState(scale)
+    val currentOffsetX by rememberUpdatedState(offsetX)
+    val currentOffsetY by rememberUpdatedState(offsetY)
+    val currentDoubleTapZoom by rememberUpdatedState(doubleTapZoom)
+    val currentMaxZoom by rememberUpdatedState(maxZoom)
+    val currentOnToggleControls by rememberUpdatedState(onToggleControls)
+    val currentActiveTool by rememberUpdatedState(activeTool)
+    val currentStylusOnly by rememberUpdatedState(stylusOnly)
+    val currentGroups by rememberUpdatedState(groups)
+
+    var lastTapTime by remember { mutableLongStateOf(0L) }
+    var lastTapPos by remember { mutableStateOf(Offset.Zero) }
+    var pendingSingleTapJob by remember { mutableStateOf<Job?>(null) }
+
+    val outerPad = 6.dp
+    val slotGap = 7.dp
+    val cols = layout.cols
+    val rows = layout.rows
+    val cellWidthDp = ((containerWidthDp - outerPad * 2 - slotGap * (cols - 1)) / cols).coerceAtLeast(80.dp)
+    val cellHeightDp = ((containerHeightDp - outerPad * 2 - slotGap * (rows - 1)) / rows).coerceAtLeast(80.dp)
+    val cellWidthPx = with(density) { cellWidthDp.toPx() }
+    val slotRenderWidthPx = if (layout == MultiPageLayout.GRID_2X2) {
+        (cellWidthPx * 1.9f).roundToInt().coerceIn(820, 1440)
+    } else {
+        (cellWidthPx * 1.85f).roundToInt().coerceIn(960, 1800)
+    }
+
+    LaunchedEffect(jumpRequests) {
+        jumpRequests.collect { targetPage ->
+            val targetGroup = findMultiPageGroupIndex(currentGroups, targetPage.coerceIn(0, controller.pageCount - 1))
+            pagerState.scrollToPage(targetGroup)
+        }
+    }
+
+    LaunchedEffect(pagerState.currentPage, groups) {
+        val firstPage = groups.getOrNull(pagerState.currentPage)?.firstOrNull() ?: 0
+        onPageChanged(firstPage)
+        onTransformUpdate(1f, 0f, 0f)
+    }
+
+    val preserveImagesDark = darkMode == DarkMode.ANATOMY_PRESERVE
+    LaunchedEffect(pagerState.currentPage, groups, slotRenderWidthPx, preserveImagesDark) {
+        val cur = pagerState.currentPage
+        groups.getOrNull(cur + 1)?.forEach { pIdx ->
+            controller.renderPage(pIdx, slotRenderWidthPx, preserveImagesDark)
+        }
+        if (layout != MultiPageLayout.GRID_2X2) {
+            groups.getOrNull(cur - 1)?.forEach { pIdx ->
+                controller.renderPage(pIdx, slotRenderWidthPx, preserveImagesDark)
+            }
+        }
+    }
+
+    val allowPagerSwipe = activeTool == DrawingTool.NONE && scale <= 1.01f
+    val pageAxis = if (layout == MultiPageLayout.STACKED_2) CrossPageAxis.VERTICAL else CrossPageAxis.HORIZONTAL
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { viewerCoords = it }
+            .pointerInput(containerWidthPx, containerHeightPx) {
+                awaitPointerEventScope {
+                    val wheelStepPx = 96.dp.toPx()
+                    var lastWheelGroupTurnMs = 0L
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type != PointerEventType.Scroll) continue
+                        var scrollX = 0f
+                        var scrollY = 0f
+                        event.changes.forEach { ch ->
+                            scrollX += ch.scrollDelta.x
+                            scrollY += ch.scrollDelta.y
+                        }
+                        if (scrollX == 0f && scrollY == 0f) continue
+
+                        if (event.keyboardModifiers.isCtrlPressed && scrollY != 0f) {
+                            val anchor = event.changes.firstOrNull()?.position
+                                ?: Offset(containerWidthPx * 0.5f, containerHeightPx * 0.5f)
+                            val oldScale = currentScale
+                            val zoomFactor = 1.15f.pow(-scrollY.coerceIn(-3f, 3f))
+                            val newScale = (oldScale * zoomFactor).coerceIn(1f, currentMaxZoom)
+                            if (newScale > 1.001f) {
+                                val ratio = newScale / oldScale
+                                val rawX = currentOffsetX * ratio + anchor.x * (1f - ratio)
+                                val rawY = currentOffsetY * ratio + anchor.y * (1f - ratio)
+                                onTransformUpdate(
+                                    newScale,
+                                    rawX.coerceIn(-containerWidthPx * (newScale - 1f), 0f),
+                                    rawY.coerceIn(-containerHeightPx * (newScale - 1f), 0f)
+                                )
+                            } else {
+                                onTransformUpdate(1f, 0f, 0f)
+                            }
+                            event.changes.forEach { it.consume() }
+                            continue
+                        }
+
+                        if (currentScale > 1.001f) {
+                            val shift = event.keyboardModifiers.isShiftPressed
+                            val deltaX = (if (shift && scrollX == 0f) scrollY else scrollX) * wheelStepPx
+                            val deltaY = (if (shift && scrollX == 0f) 0f else scrollY) * wheelStepPx
+                            val minX = -containerWidthPx * (currentScale - 1f)
+                            val minY = -containerHeightPx * (currentScale - 1f)
+                            onTransformUpdate(
+                                currentScale,
+                                (currentOffsetX - deltaX).coerceIn(minX, 0f),
+                                (currentOffsetY - deltaY).coerceIn(minY, 0f)
+                            )
+                        } else {
+                            val primaryAxis = if (scrollY != 0f) scrollY else scrollX
+                            val now = SystemClock.uptimeMillis()
+                            val lastGroup = (currentGroups.size - 1).coerceAtLeast(0)
+                            if (abs(primaryAxis) >= 0.1f && now - lastWheelGroupTurnMs >= 180L) {
+                                val targetGroup = if (primaryAxis > 0f) {
+                                    (pagerState.currentPage + 1).coerceAtMost(lastGroup)
+                                } else {
+                                    (pagerState.currentPage - 1).coerceAtLeast(0)
+                                }
+                                if (targetGroup != pagerState.currentPage) {
+                                    lastWheelGroupTurnMs = now
+                                    coroutineScope.launch { pagerState.animateScrollToPage(targetGroup) }
+                                }
+                            }
+                        }
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
+            .pointerInput(containerWidthPx, containerHeightPx) {
+                awaitEachGesture {
+                    val firstDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val firstIsStylus = firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser
+                    val firstIsMouse = firstDown.type == PointerType.Mouse
+                    val firstIsMouseSecondary = firstIsMouse && (
+                            currentEvent.buttons.isSecondaryPressed ||
+                                    StylusHardwareState.isMouseSecondaryPressed
+                            )
+
+                    if (firstIsMouseSecondary) {
+                        if (!currentActiveTool.isInkTool) {
+                            firstDown.consume()
+                            do {
+                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                event.changes.forEach { if (it.type == PointerType.Mouse) it.consume() }
+                            } while (event.changes.any { it.pressed })
+                        }
+                        return@awaitEachGesture
+                    }
+
+                    if (firstIsStylus) {
+                        stylusTracker.lastStylusMs = System.currentTimeMillis()
+                        stylusTracker.isStylusDown = true
+                        if (currentActiveTool.isInkTool) {
+                            do {
+                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                val stillDown = event.changes.any { it.pressed && (it.type == PointerType.Stylus || it.type == PointerType.Eraser) }
+                                stylusTracker.isStylusDown = stillDown
+                                if (stillDown) stylusTracker.lastStylusMs = System.currentTimeMillis()
+                                event.changes.forEach { if (it.type == PointerType.Touch) it.consume() }
+                            } while (event.changes.any { it.pressed })
+                            stylusTracker.isStylusDown = false
+                            stylusTracker.lastStylusMs = System.currentTimeMillis()
+                            return@awaitEachGesture
+                        }
+                    }
+
+                    if (currentActiveTool.isInkTool &&
+                        currentStylusOnly &&
+                        firstDown.type == PointerType.Touch &&
+                        (stylusTracker.isStylusDown || (System.currentTimeMillis() - stylusTracker.lastStylusMs) < 450L)
+                    ) {
+                        firstDown.consume()
+                        do {
+                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            event.changes.forEach { if (it.type == PointerType.Touch) it.consume() }
+                        } while (event.changes.any { it.pressed })
+                        return@awaitEachGesture
+                    }
+
+                    val downPos = firstDown.position
+                    val downTime = System.currentTimeMillis()
+                    val wasScrollingOnDown = pagerState.isScrollInProgress
+                    var movedBeyondSlop = false
+                    var wasMultiTouch = false
+                    var overlayOwnsMultiTouch = false
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    do {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        val touchChanges = event.changes.filter { it.pressed && it.type == PointerType.Touch }
+                        val pressedCount = touchChanges.size
+                        val fingerCountChanged = event.changes.any { it.pressed != it.previousPressed }
+
+                        if (pressedCount >= 2) {
+                            if (!wasMultiTouch) {
+                                val selBounds = OverlayGestureState.selectedItemBoundsInRoot
+                                val vc = viewerCoords
+                                if (selBounds != null && vc != null &&
+                                    touchChanges.any { selBounds.inflate(44f).contains(vc.localToRoot(it.position)) }
+                                ) {
+                                    overlayOwnsMultiTouch = true
+                                }
+                            }
+                            wasMultiTouch = true
+                            movedBeyondSlop = true
+                            pendingSingleTapJob?.cancel()
+                            if (overlayOwnsMultiTouch) continue
+
+                            if (!fingerCountChanged) {
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val oldCentroid = event.calculateCentroid(useCurrent = false)
+                                if (oldCentroid != Offset.Unspecified) {
+                                    val oldScale = currentScale
+                                    val newScale = (oldScale * zoomChange).coerceIn(1f, currentMaxZoom)
+                                    val ratio = newScale / oldScale
+                                    val rawX = currentOffsetX * ratio + oldCentroid.x * (1f - ratio) + panChange.x
+                                    val rawY = currentOffsetY * ratio + oldCentroid.y * (1f - ratio) + panChange.y
+                                    if (newScale > 1.001f) {
+                                        onTransformUpdate(
+                                            newScale,
+                                            rawX.coerceIn(-containerWidthPx * (newScale - 1f), 0f),
+                                            rawY.coerceIn(-containerHeightPx * (newScale - 1f), 0f)
+                                        )
+                                    } else onTransformUpdate(1f, 0f, 0f)
+                                }
+                            }
+                            event.changes.forEach { it.consume() }
+                        } else if (pressedCount == 1) {
+                            val change = touchChanges[0]
+                            if (!movedBeyondSlop && (change.position - downPos).getDistance() > touchSlop) {
+                                movedBeyondSlop = true
+                                pendingSingleTapJob?.cancel()
+                            }
+                        } else if (firstIsMouse) {
+                            val mouseCh = event.changes.firstOrNull { it.id == firstDown.id && it.pressed }
+                            if (mouseCh != null && !movedBeyondSlop && (mouseCh.position - downPos).getDistance() > touchSlop) {
+                                movedBeyondSlop = true
+                                pendingSingleTapJob?.cancel()
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+
+                    if (currentActiveTool == DrawingTool.NONE) {
+                        val now = System.currentTimeMillis()
+                        if (!wasScrollingOnDown && !wasMultiTouch && !movedBeyondSlop && (now - downTime) < 300L) {
+                            if (!currentDoubleTapZoom) {
+                                coroutineScope.launch { delay(25L); currentOnToggleControls() }
+                            } else if (now - lastTapTime < 280L && (downPos - lastTapPos).getDistance() < 120f) {
+                                pendingSingleTapJob?.cancel(); lastTapTime = 0L
+                                if (currentScale > 1.05f) onTransformUpdate(1f, 0f, 0f)
+                                else {
+                                    val targetScale = 2.3f.coerceAtMost(currentMaxZoom)
+                                    onTransformUpdate(
+                                        targetScale,
+                                        (downPos.x * (1f - targetScale)).coerceIn(-containerWidthPx * (targetScale - 1f), 0f),
+                                        (downPos.y * (1f - targetScale)).coerceIn(-containerHeightPx * (targetScale - 1f), 0f)
+                                    )
+                                }
+                            } else {
+                                lastTapTime = now; lastTapPos = downPos
+                                pendingSingleTapJob?.cancel()
+                                pendingSingleTapJob = coroutineScope.launch { delay(230L); currentOnToggleControls() }
+                            }
+                        }
+                    }
+                }
+            }
+            .pointerInput(containerWidthPx, containerHeightPx) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Final)
+                    val isTouch = down.type == PointerType.Touch
+                    val isMousePrimaryInReadMode = down.type == PointerType.Mouse &&
+                            currentActiveTool == DrawingTool.NONE &&
+                            !currentEvent.buttons.isSecondaryPressed &&
+                            !StylusHardwareState.isMouseSecondaryPressed
+                    if (!isTouch && !isMousePrimaryInReadMode) return@awaitEachGesture
+                    if (isTouch && currentActiveTool.isInkTool && !currentStylusOnly) return@awaitEachGesture
+
+                    var moved = false
+                    val downPos = down.position
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    do {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Final)
+                        val ch = if (isTouch) {
+                            val touches = event.changes.filter { it.pressed && it.type == PointerType.Touch }
+                            if (touches.size != 1) break
+                            touches[0]
+                        } else {
+                            if (event.buttons.isSecondaryPressed || StylusHardwareState.isMouseSecondaryPressed) break
+                            event.changes.firstOrNull { it.id == down.id && it.pressed } ?: break
+                        }
+                        if (ch.isConsumed) break
+                        if (!moved && (ch.position - downPos).getDistance() > touchSlop) moved = true
+
+                        if (currentScale > 1.001f) {
+                            val panChange = ch.position - ch.previousPosition
+                            if (panChange != Offset.Zero) {
+                                onTransformUpdate(
+                                    currentScale,
+                                    (currentOffsetX + panChange.x).coerceIn(-containerWidthPx * (currentScale - 1f), 0f),
+                                    (currentOffsetY + panChange.y).coerceIn(-containerHeightPx * (currentScale - 1f), 0f)
+                                )
+                                ch.consume()
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+
+                    if (!moved && currentActiveTool.toOverlayEditMode() != OverlayEditMode.READ_ONLY) {
+                        overlayCallbacks.onSelectItem(null)
+                    }
+                }
+            }
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = allowPagerSwipe,
+                pageSpacing = 12.dp,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale; scaleY = scale; translationX = offsetX; translationY = offsetY
+                        transformOrigin = TransformOrigin(0f, 0f)
+                    }
+                    .onGloballyPositioned { pageLocator.contentCoords = it }
+            ) { groupIndex ->
+                val groupPages = groups.getOrNull(groupIndex).orEmpty()
+                val isStandaloneCover = layout == MultiPageLayout.SIDE_BY_SIDE_2 &&
+                        separateCoverPage &&
+                        groupPages.size == 1 &&
+                        groupPages[0] == 0
+
+                if (isStandaloneCover) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(outerPad),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(cellWidthDp)
+                                .height(cellHeightDp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            PdfPageItem(
+                                controller = controller,
+                                annotationState = annotationState,
+                                pageLocator = pageLocator,
+                                pageIndex = 0,
+                                crossPageAxis = pageAxis,
+                                activeTool = activeTool,
+                                drawingConfig = drawingConfig,
+                                stylusOnly = stylusOnly,
+                                penColorArgb = penColorArgb,
+                                highlighterColorArgb = highlighterColorArgb,
+                                penWidthNorm = penWidthNorm,
+                                highlighterWidthNorm = highlighterWidthNorm,
+                                selectedOverlayId = selectedOverlayId,
+                                revealedTapeIds = revealedTapeIds,
+                                overlayCallbacks = overlayCallbacks,
+                                renderWidthPx = slotRenderWidthPx,
+                                containerWidthDp = cellWidthDp,
+                                containerHeightDp = cellHeightDp,
+                                fitMode = FitMode.FIT_PAGE,
+                                darkMode = darkMode,
+                                fillFullScreenBox = true,
+                                innerPaddingDp = 0.dp,
+                                zoomScale = scale
+                            )
+                        }
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(outerPad),
+                        verticalArrangement = Arrangement.spacedBy(slotGap, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        for (r in 0 until rows) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(slotGap, Alignment.CenterHorizontally),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                for (c in 0 until cols) {
+                                    val slotIdx = r * cols + c
+                                    val pageIdx = groupPages.getOrNull(slotIdx)
+                                    Box(
+                                        modifier = Modifier
+                                            .width(cellWidthDp)
+                                            .height(cellHeightDp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (pageIdx != null) {
+                                            PdfPageItem(
+                                                controller = controller,
+                                                annotationState = annotationState,
+                                                pageLocator = pageLocator,
+                                                pageIndex = pageIdx,
+                                                crossPageAxis = pageAxis,
+                                                activeTool = activeTool,
+                                                drawingConfig = drawingConfig,
+                                                stylusOnly = stylusOnly,
+                                                penColorArgb = penColorArgb,
+                                                highlighterColorArgb = highlighterColorArgb,
+                                                penWidthNorm = penWidthNorm,
+                                                highlighterWidthNorm = highlighterWidthNorm,
+                                                selectedOverlayId = selectedOverlayId,
+                                                revealedTapeIds = revealedTapeIds,
+                                                overlayCallbacks = overlayCallbacks,
+                                                renderWidthPx = slotRenderWidthPx,
+                                                containerWidthDp = cellWidthDp,
+                                                containerHeightDp = cellHeightDp,
+                                                fitMode = FitMode.FIT_PAGE,
+                                                darkMode = darkMode,
+                                                fillFullScreenBox = true,
+                                                innerPaddingDp = 0.dp,
+                                                zoomScale = scale
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun PdfPageItem(
     controller: PdfController,
@@ -3828,6 +4685,7 @@ private fun PdfPageItem(
     darkMode: DarkMode,
     fillFullScreenBox: Boolean,
     verticalPaddingDp: Dp = 6.dp,
+    innerPaddingDp: Dp? = null,
     zoomScale: Float = 1f
 ) {
     val preserveImagesDark = darkMode == DarkMode.ANATOMY_PRESERVE
@@ -3864,8 +4722,8 @@ private fun PdfPageItem(
         onDispose { pageLocator?.pageCoords?.remove(pageIndex) }
     }
 
-    val paddingH = if (fillFullScreenBox) 8.dp else 16.dp
-    val paddingV = if (fillFullScreenBox) 8.dp else 12.dp
+    val paddingH = innerPaddingDp ?: if (fillFullScreenBox) 8.dp else 16.dp
+    val paddingV = innerPaddingDp ?: if (fillFullScreenBox) 8.dp else 12.dp
     val maxPageWidth = (containerWidthDp - paddingH).coerceAtLeast(100.dp)
     val maxPageHeight = (containerHeightDp - paddingV).coerceAtLeast(100.dp)
 

@@ -89,6 +89,9 @@ fun DrawingToolbar(
     exitLabel: String = "Bitti",
     showTapeTool: Boolean = true,
     alwaysShowExport: Boolean = false,
+    pageLabelOverride: String? = null,
+    canPrevPage: Boolean = currentPageIndex > 0,
+    canNextPage: Boolean = currentPageIndex < pageCount - 1,
     onCollapse: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -478,14 +481,14 @@ fun DrawingToolbar(
 
                     if (pageCount > 1) {
                         ToolbarVerticalDivider()
-                        SmallIconPill(label = "‹", enabled = currentPageIndex > 0, onClick = onPrevPage)
+                        SmallIconPill(label = "‹", enabled = canPrevPage, onClick = onPrevPage)
                         Text(
-                            text = "${currentPageIndex + 1}/$pageCount",
+                            text = pageLabelOverride ?: "${currentPageIndex + 1}/$pageCount",
                             color = Color(0xFFD6D6E0),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium
                         )
-                        SmallIconPill(label = "›", enabled = currentPageIndex < pageCount - 1, onClick = onNextPage)
+                        SmallIconPill(label = "›", enabled = canNextPage, onClick = onNextPage)
                     }
                 }
 
