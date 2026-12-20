@@ -92,6 +92,7 @@ fun DrawingToolbar(
     pageLabelOverride: String? = null,
     canPrevPage: Boolean = currentPageIndex > 0,
     canNextPage: Boolean = currentPageIndex < pageCount - 1,
+    onOpenPageGrid: (() -> Unit)? = null,
     onCollapse: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -219,6 +220,10 @@ fun DrawingToolbar(
                 }
 
                 ToolbarVerticalDivider()
+
+                if (onOpenPageGrid != null) {
+                    SmallIconPill(label = "⊞", enabled = true, onClick = onOpenPageGrid)
+                }
 
                 FilledTonalButton(
                     onClick = onExitDrawing,

@@ -8,11 +8,13 @@ import android.graphics.Paint as AndroidPaint
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
+import android.util.LruCache
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -31,6 +33,10 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,6 +80,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -392,26 +399,25 @@ object InfiniteNotebookStore {
 
 private data class VerticalSpan(val top: Float, val bottom: Float)
 
+data class NotebookPageSlice(
+    val pageIndex: Int,
+    val topNorm: Float,
+    val bottomNorm: Float
+)
+
 object InfiniteNotebookPdfExporter {
     private const val A4_W_PT = 595
     private const val A4_H_PT = 842
-    private const val A4_RATIO = A4_H_PT.toFloat() / A4_W_PT.toFloat()
+    internal const val A4_RATIO = A4_H_PT.toFloat() / A4_W_PT.toFloat()
+    internal const val A4_ASPECT_RATIO = A4_W_PT.toFloat() / A4_H_PT.toFloat()
     private const val PAGE_MARGIN_NORM = 0.036f
-    private const val USABLE_HEIGHT_NORM = A4_RATIO - PAGE_MARGIN_NORM * 2f
+    internal const val USABLE_HEIGHT_NORM = A4_RATIO - PAGE_MARGIN_NORM * 2f
+    private const val REF_MEASURE_WIDTH_PX = 1488f
 
-    suspend fun exportSmartPdf(
-        context: Context,
-        meta: InfiniteNotebookMeta,
+    fun computeSmartPageSlices(
         content: InfiniteNotebookContent,
-        layerOrder: List<ContentLayer>,
-        onProgress: (done: Int, total: Int) -> Unit
-    ): ToolResult = withContext(Dispatchers.IO) {
-        val safeTitle = sanitizeFileName(meta.title, defaultTimestampName("NotDefteri"))
-        val fileName = "$safeTitle.pdf"
-        val bmpW = 1488
-        val bmpH = (bmpW * A4_RATIO).roundToInt()
-        val wFloat = bmpW.toFloat()
-
+        measureTextNoteHeightNorm: (TextNoteItem) -> Float
+    ): List<NotebookPageSlice> {
         val rawSpans = ArrayList<VerticalSpan>()
         val strokeIntervals = content.strokes.mapNotNull { s ->
             if (s.points.isEmpty()) return@mapNotNull null
@@ -437,7 +443,7 @@ object InfiniteNotebookPdfExporter {
         rawSpans.addAll(mergedStrokeSpans)
 
         content.textNotes.forEach { note ->
-            val measuredH = measureAndroidTextNoteHeightPx(context, note, wFloat) / wFloat
+            val measuredH = measureTextNoteHeightNorm(note).coerceAtLeast(0.02f)
             rawSpans.add(VerticalSpan(note.yNorm.coerceAtLeast(0f), note.yNorm + measuredH + 0.008f))
         }
 
@@ -445,57 +451,127 @@ object InfiniteNotebookPdfExporter {
             rawSpans.add(VerticalSpan(img.yNorm.coerceAtLeast(0f), img.yNorm + img.heightNorm + 0.008f))
         }
 
-        val maxContentY = (rawSpans.maxOfOrNull { it.bottom } ?: 0.5f).coerceAtLeast(0.5f)
-        val slices = computeSmartSlices(rawSpans, maxContentY)
+        val maxContentY = (rawSpans.maxOfOrNull { it.bottom } ?: USABLE_HEIGHT_NORM).coerceAtLeast(USABLE_HEIGHT_NORM)
+        val rawSlices = computeSmartSlices(rawSpans, maxContentY)
+        return rawSlices.mapIndexed { idx, (top, bottom) ->
+            NotebookPageSlice(pageIndex = idx, topNorm = top, bottomNorm = bottom)
+        }
+    }
+
+    fun computeSmartPageSlices(
+        context: Context,
+        content: InfiniteNotebookContent
+    ): List<NotebookPageSlice> = computeSmartPageSlices(content) { note ->
+        measureAndroidTextNoteHeightPx(context, note, REF_MEASURE_WIDTH_PX) / REF_MEASURE_WIDTH_PX
+    }
+
+    internal fun findActiveSliceIndex(
+        slices: List<NotebookPageSlice>,
+        scrollYNorm: Float,
+        viewportW: Float,
+        viewportH: Float,
+        scale: Float
+    ): Int {
+        if (slices.isEmpty()) return 0
+        val safeW = viewportW.coerceAtLeast(1f)
+        val safeScale = scale.coerceAtLeast(MIN_NOTEBOOK_SCALE)
+        val visibleHeightNorm = viewportH / (safeW * safeScale)
+        val probeOffset = minOf(visibleHeightNorm * 0.25f, USABLE_HEIGHT_NORM * 0.18f)
+        val focusY = (scrollYNorm + probeOffset).coerceAtLeast(0f)
+        val idx = slices.indexOfLast { focusY >= it.topNorm }
+        return idx.coerceIn(0, slices.lastIndex)
+    }
+
+    internal fun renderPageSliceBitmap(
+        context: Context,
+        meta: InfiniteNotebookMeta,
+        content: InfiniteNotebookContent,
+        layerOrder: List<ContentLayer>,
+        slice: NotebookPageSlice,
+        widthPx: Int
+    ): Bitmap {
+        val bmpW = widthPx.coerceAtLeast(120)
+        val bmpH = (bmpW * A4_RATIO).roundToInt().coerceAtLeast(160)
+        val wFloat = bmpW.toFloat()
+        val isDarkPaper = meta.paperTheme == NotebookPaperTheme.DARK
+        val imgPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG)
+
+        val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+        val canvas = AndroidCanvas(bmp)
+        canvas.drawColor(meta.paperTheme.bgArgb)
+
+        drawPdfPaperPattern(canvas, wFloat, bmpH.toFloat(), meta.template, meta.paperTheme)
+
+        val sliceTop = slice.topNorm
+        val sliceBottom = slice.bottomNorm
+        val marginPx = PAGE_MARGIN_NORM * wFloat
+        val clipBottomPx = (marginPx + (sliceBottom - sliceTop) * wFloat).coerceAtMost(bmpH - marginPx)
+
+        canvas.save()
+        canvas.clipRect(0f, marginPx, wFloat, clipBottomPx)
+        canvas.translate(0f, marginPx - sliceTop * wFloat)
+
+        layerOrder.forEach { layer ->
+            when (layer) {
+                ContentLayer.IMAGE -> {
+                    content.imageNotes.forEach { img ->
+                        if (img.yNorm + img.heightNorm >= sliceTop - 0.08f && img.yNorm <= sliceBottom + 0.08f) {
+                            drawAndroidImageNote(canvas, img, wFloat, wFloat, imgPaint)
+                        }
+                    }
+                }
+                ContentLayer.INK -> {
+                    val visibleStrokes = content.strokes.filter { s ->
+                        if (s.points.isEmpty()) return@filter false
+                        var minY = Float.MAX_VALUE
+                        var maxY = -Float.MAX_VALUE
+                        s.points.forEach { pt ->
+                            if (pt.y < minY) minY = pt.y
+                            if (pt.y > maxY) maxY = pt.y
+                        }
+                        val pad = max(s.widthNorm, 0.02f)
+                        maxY + pad >= sliceTop && minY - pad <= sliceBottom
+                    }
+                    visibleStrokes.filter { it.tool == StrokeToolType.HIGHLIGHTER }
+                        .forEach { drawAndroidStroke(canvas, it, wFloat, wFloat, isDarkPaper) }
+                    visibleStrokes.filter { it.tool == StrokeToolType.PEN }
+                        .forEach { drawAndroidStroke(canvas, it, wFloat, wFloat, isDarkPaper) }
+                }
+                ContentLayer.TEXT -> {
+                    content.textNotes.forEach { note ->
+                        if (note.yNorm <= sliceBottom + 0.08f) {
+                            drawAndroidTextNote(context, canvas, note, wFloat, wFloat)
+                        }
+                    }
+                }
+            }
+        }
+        canvas.restore()
+        return bmp
+    }
+
+    suspend fun exportSmartPdf(
+        context: Context,
+        meta: InfiniteNotebookMeta,
+        content: InfiniteNotebookContent,
+        layerOrder: List<ContentLayer>,
+        onProgress: (done: Int, total: Int) -> Unit
+    ): ToolResult = withContext(Dispatchers.IO) {
+        val safeTitle = sanitizeFileName(meta.title, defaultTimestampName("NotDefteri"))
+        val fileName = "$safeTitle.pdf"
+        val bmpW = REF_MEASURE_WIDTH_PX.roundToInt()
+
+        val slices = computeSmartPageSlices(context, content)
         val totalPages = slices.size.coerceAtLeast(1)
 
         val outDoc = PdfDocument()
         val imgPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG)
-        val isDarkPaper = meta.paperTheme == NotebookPaperTheme.DARK
 
         try {
-            slices.forEachIndexed { pageIdx, (sliceTop, sliceBottom) ->
+            slices.forEachIndexed { pageIdx, slice ->
                 onProgress(pageIdx, totalPages)
-                val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                val bmp = renderPageSliceBitmap(context, meta, content, layerOrder, slice, bmpW)
                 try {
-                    val canvas = AndroidCanvas(bmp)
-                    canvas.drawColor(meta.paperTheme.bgArgb)
-
-                    drawPdfPaperPattern(canvas, wFloat, bmpH.toFloat(), meta.template, meta.paperTheme)
-
-                    val marginPx = PAGE_MARGIN_NORM * wFloat
-                    val clipBottomPx = (marginPx + (sliceBottom - sliceTop) * wFloat).coerceAtMost(bmpH - marginPx)
-
-                    canvas.save()
-                    canvas.clipRect(0f, marginPx, wFloat, clipBottomPx)
-                    canvas.translate(0f, marginPx - sliceTop * wFloat)
-
-                    layerOrder.forEach { layer ->
-                        when (layer) {
-                            ContentLayer.IMAGE -> {
-                                content.imageNotes.forEach { img ->
-                                    if (img.yNorm + img.heightNorm >= sliceTop - 0.05f && img.yNorm <= sliceBottom + 0.05f) {
-                                        drawAndroidImageNote(canvas, img, wFloat, wFloat, imgPaint)
-                                    }
-                                }
-                            }
-                            ContentLayer.INK -> {
-                                content.strokes.filter { it.tool == StrokeToolType.HIGHLIGHTER }
-                                    .forEach { drawAndroidStroke(canvas, it, wFloat, wFloat, isDarkPaper) }
-                                content.strokes.filter { it.tool == StrokeToolType.PEN }
-                                    .forEach { drawAndroidStroke(canvas, it, wFloat, wFloat, isDarkPaper) }
-                            }
-                            ContentLayer.TEXT -> {
-                                content.textNotes.forEach { note ->
-                                    if (note.yNorm <= sliceBottom + 0.05f) {
-                                        drawAndroidTextNote(context, canvas, note, wFloat, wFloat)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    canvas.restore()
-
                     val pageInfo = PdfDocument.PageInfo.Builder(A4_W_PT, A4_H_PT, pageIdx + 1).create()
                     val outPage = outDoc.startPage(pageInfo)
                     outPage.canvas.drawColor(meta.paperTheme.bgArgb)
@@ -593,15 +669,17 @@ object InfiniteNotebookPdfExporter {
         template: NotebookTemplate,
         paperTheme: NotebookPaperTheme
     ) {
+        val scaleFactor = (w / REF_MEASURE_WIDTH_PX).coerceIn(0.35f, 1.5f)
         val linePaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = paperTheme.lineArgb; strokeWidth = 1.6f; style = AndroidPaint.Style.STROKE
+            color = paperTheme.lineArgb; strokeWidth = max(0.8f, 1.6f * scaleFactor); style = AndroidPaint.Style.STROKE
         }
         val dotPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
             color = paperTheme.lineArgb; style = AndroidPaint.Style.FILL
         }
         val accentPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = paperTheme.accentArgb; strokeWidth = 2.4f; style = AndroidPaint.Style.STROKE
+            color = paperTheme.accentArgb; strokeWidth = max(1.1f, 2.4f * scaleFactor); style = AndroidPaint.Style.STROKE
         }
+        val dotRadius = max(0.9f, 2.2f * scaleFactor)
         val step = w * 0.042f
 
         when (template) {
@@ -621,7 +699,7 @@ object InfiniteNotebookPdfExporter {
                 var y = step
                 while (y < h) {
                     var x = step
-                    while (x < w) { canvas.drawCircle(x, y, 2.2f, dotPaint); x += step }
+                    while (x < w) { canvas.drawCircle(x, y, dotRadius, dotPaint); x += step }
                     y += step
                 }
             }
@@ -908,7 +986,30 @@ fun InfiniteNotebookScreen(
     var showLayerDialog by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var showPageGrid by remember(meta.id) { mutableStateOf(false) }
     var isToolbarCollapsed by remember(meta.id) { mutableStateOf(false) }
+    var pageJumpJob by remember { mutableStateOf<Job?>(null) }
+
+    val contentSnapshot = remember(strokes, textNotes, imageNotes) {
+        InfiniteNotebookContent(strokes, textNotes, imageNotes)
+    }
+    var pageSlices by remember(meta.id) {
+        mutableStateOf(listOf(NotebookPageSlice(0, 0f, InfiniteNotebookPdfExporter.USABLE_HEIGHT_NORM)))
+    }
+    LaunchedEffect(meta.id, contentSnapshot) {
+        pageSlices = withContext(Dispatchers.Default) {
+            InfiniteNotebookPdfExporter.computeSmartPageSlices(context, contentSnapshot)
+        }
+    }
+    val activePageIndex = remember(pageSlices, scrollYNorm, viewportWState, viewportHState, scale) {
+        InfiniteNotebookPdfExporter.findActiveSliceIndex(
+            slices = pageSlices,
+            scrollYNorm = scrollYNorm,
+            viewportW = viewportWState,
+            viewportH = viewportHState,
+            scale = scale
+        )
+    }
 
     ReaderWindowEffects(
         immersive = immersiveMode &&
@@ -918,16 +1019,18 @@ fun InfiniteNotebookScreen(
                 editingSizeSlot == null &&
                 !showLayerDialog &&
                 !showClearDialog &&
-                !showExportDialog,
+                !showExportDialog &&
+                !showPageGrid,
         keepScreenOn = keepScreenOn
     )
 
-    val maxContentY = remember(strokes, textNotes, imageNotes) {
+    val maxContentY = remember(strokes, textNotes, imageNotes, pageSlices) {
         var maxY = 0f
         strokes.forEach { s -> s.points.forEach { if (it.y > maxY) maxY = it.y } }
         textNotes.forEach { n -> if (n.yNorm + 0.2f > maxY) maxY = n.yNorm + 0.2f }
         imageNotes.forEach { img -> if (img.yNorm + img.heightNorm > maxY) maxY = img.yNorm + img.heightNorm }
-        maxY
+        val sliceBottom = pageSlices.lastOrNull()?.bottomNorm ?: 0f
+        max(maxY, sliceBottom)
     }
     val dynamicMaxScrollY = max(maxContentY, scrollYNorm) + 2.4f
 
@@ -986,6 +1089,7 @@ fun InfiniteNotebookScreen(
         anchorX: Float = viewportWState * 0.5f,
         anchorY: Float = viewportHState * 0.5f
     ) {
+        pageJumpJob?.cancel()
         val vpW = viewportWState.coerceAtLeast(1f)
         val oldS = scale
         val newS = (oldS * factor).coerceIn(MIN_NOTEBOOK_SCALE, MAX_NOTEBOOK_SCALE)
@@ -999,6 +1103,7 @@ fun InfiniteNotebookScreen(
     }
 
     fun scrollNotebookByViewportFraction(fraction: Float) {
+        pageJumpJob?.cancel()
         val vpW = viewportWState.coerceAtLeast(1f)
         val vpH = viewportHState.coerceAtLeast(480f)
         val deltaNorm = (vpH * fraction) / (vpW * scale)
@@ -1015,6 +1120,11 @@ fun InfiniteNotebookScreen(
                 showExportDialog
         if (hasBlockingDialog) {
             false
+        } else if (showPageGrid) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ESCAPE && event.repeatCount == 0) {
+                showPageGrid = false
+                true
+            } else false
         } else {
             dispatchDocumentShortcutKey(
                 event = event,
@@ -1056,6 +1166,7 @@ fun InfiniteNotebookScreen(
         val wrapper: (KeyEvent) -> Boolean = { ev -> currentKeyHandler(ev) }
         KeyboardShortcutHost.activeHandler = wrapper
         onDispose {
+            pageJumpJob?.cancel()
             StylusHardwareState.suppressMouseBack = false
             if (KeyboardShortcutHost.activeHandler === wrapper) {
                 KeyboardShortcutHost.activeHandler = null
@@ -1063,7 +1174,13 @@ fun InfiniteNotebookScreen(
             OverlayGestureState.clearSelectionBounds()
         }
     }
-    BackHandler { onClose() }
+    BackHandler {
+        if (showPageGrid) {
+            showPageGrid = false
+        } else {
+            onClose()
+        }
+    }
 
     val isDarkPaper = meta.paperTheme == NotebookPaperTheme.DARK
     val currentScale by rememberUpdatedState(scale)
@@ -1077,6 +1194,34 @@ fun InfiniteNotebookScreen(
     val currentPenWidth by rememberUpdatedState(penWidthNorm)
     val currentHlWidth by rememberUpdatedState(highlighterWidthNorm)
     val currentMaxScroll by rememberUpdatedState(dynamicMaxScrollY)
+
+    fun openPageGrid() {
+        pageJumpJob?.cancel()
+        selectedItemId = null
+        OverlayGestureState.clearSelectionBounds()
+        showPageGrid = true
+    }
+
+    fun jumpToPageSlice(slice: NotebookPageSlice) {
+        pageJumpJob?.cancel()
+        val vpW = viewportWState.coerceAtLeast(1f)
+        val safeScale = scale.coerceIn(MIN_NOTEBOOK_SCALE, MAX_NOTEBOOK_SCALE)
+        offsetX = clampOffsetX(offsetX, safeScale, vpW)
+        val maxScrollCeiling = max(maxContentY, slice.topNorm)
+            .coerceAtMost(currentMaxScroll)
+            .coerceAtLeast(0f)
+        val targetY = slice.topNorm.coerceIn(0f, maxScrollCeiling)
+        val startY = scrollYNorm.coerceIn(0f, currentMaxScroll)
+        pageJumpJob = scope.launch {
+            animate(
+                initialValue = startY,
+                targetValue = targetY,
+                animationSpec = tween(durationMillis = 300)
+            ) { value, _ ->
+                scrollYNorm = value.coerceIn(0f, currentMaxScroll)
+            }
+        }
+    }
 
     fun eraseAtWorld(worldPt: NormPoint, sessionId: Long) {
         val (updated, changed) = applyEraserToStrokes(
@@ -1140,6 +1285,7 @@ fun InfiniteNotebookScreen(
                                     scrollY += ch.scrollDelta.y
                                 }
                                 if (scrollX == 0f && scrollY == 0f) continue
+                                pageJumpJob?.cancel()
 
                                 if (ev.keyboardModifiers.isCtrlPressed && scrollY != 0f) {
                                     val anchor = ev.changes.firstOrNull()?.position
@@ -1242,6 +1388,7 @@ fun InfiniteNotebookScreen(
                                     if (overlayOwnsMultiTouch) continue
 
                                     if (!countChanged) {
+                                        pageJumpJob?.cancel()
                                         val zoomChange = ev.calculateZoom()
                                         val panChange = ev.calculatePan()
                                         val oldCentroid = ev.calculateCentroid(useCurrent = false)
@@ -1290,6 +1437,7 @@ fun InfiniteNotebookScreen(
                                 if (!moved && (ch.position - startPos).getDistance() > slop) moved = true
                                 val delta = ch.position - ch.previousPosition
                                 if (delta != Offset.Zero) {
+                                    pageJumpJob?.cancel()
                                     if (currentScale > 1.001f) {
                                         offsetX = (currentOffsetX + delta.x).coerceIn(-viewportW * (currentScale - 1f), 0f)
                                     }
@@ -1658,7 +1806,7 @@ fun InfiniteNotebookScreen(
         }
 
         AnimatedVisibility(
-            visible = !isToolbarCollapsed,
+            visible = !isToolbarCollapsed && !showPageGrid,
             enter = slideInVertically(tween(220)) { -it } + fadeIn(tween(180)),
             exit = slideOutVertically(tween(200)) { -it } + fadeOut(tween(150)),
             modifier = Modifier.align(Alignment.TopCenter)
@@ -1713,13 +1861,14 @@ fun InfiniteNotebookScreen(
                 exitLabel = "← Çık",
                 showTapeTool = false,
                 alwaysShowExport = true,
+                onOpenPageGrid = { openPageGrid() },
                 onCollapse = { isToolbarCollapsed = true }
             )
         }
 
         // Araç çubuğu gizliyken üst sağ geri getirme kulakçığı
         AnimatedVisibility(
-            visible = isToolbarCollapsed,
+            visible = isToolbarCollapsed && !showPageGrid,
             enter = slideInVertically(tween(200)) { -it } + fadeIn(tween(180)),
             exit = slideOutVertically(tween(160)) { -it } + fadeOut(tween(120)),
             modifier = Modifier.align(Alignment.TopEnd)
@@ -1732,36 +1881,73 @@ fun InfiniteNotebookScreen(
         }
 
         // Sağ alt bilgi rozeti
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .navigationBarsPadding()
-                .padding(14.dp)
-        ) {
-            if (scale > 1.05f || scale < 0.95f) {
+        if (!showPageGrid) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(14.dp)
+            ) {
+                if (scale > 1.05f || scale < 0.95f) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.clip(RoundedCornerShape(14.dp)).clickable { scale = 1f; offsetX = 0f }
+                    ) {
+                        Text(
+                            text = "%${(scale * 100f).roundToInt()}",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                val pageBadgeText = if (pageSlices.size > 1) {
+                    "${meta.title} • Sayfa ${activePageIndex + 1}/${pageSlices.size}"
+                } else {
+                    "${meta.title} • Sayfa 1"
+                }
                 Surface(
-                    color = Color.Black.copy(alpha = 0.65f),
+                    color = Color.Black.copy(alpha = 0.62f),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
                     shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.clip(RoundedCornerShape(14.dp)).clickable { scale = 1f; offsetX = 0f }
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { openPageGrid() }
                 ) {
                     Text(
-                        text = "%${(scale * 100f).roundToInt()}",
+                        text = pageBadgeText,
                         color = Color.White,
                         fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
             }
-            val approxPage = (scrollYNorm / 1.34f).toInt() + 1
-            Surface(
-                color = Color.Black.copy(alpha = 0.62f),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text("${meta.title} • ~Sayfa $approxPage", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
-            }
+        }
+
+        // Çoklu sayfa / bölüm önizleme ızgarası
+        AnimatedVisibility(
+            visible = showPageGrid,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            NotebookPageGridOverlay(
+                meta = meta,
+                content = contentSnapshot,
+                layerOrder = drawingConfig.layerOrder,
+                slices = pageSlices,
+                activePageIndex = activePageIndex,
+                onSelectSlice = { targetSlice ->
+                    showPageGrid = false
+                    jumpToPageSlice(targetSlice)
+                },
+                onClose = { showPageGrid = false }
+            )
         }
 
         // Diyaloglar
@@ -2641,4 +2827,236 @@ private fun ExportInfiniteNotebookDialog(
             if (!isExporting) TextButton(onClick = onDismiss) { Text("Kapat") }
         }
     )
+}
+
+// =========================================================================
+// 5. Sonsuz Not Defteri Çoklu Sayfa / Bölüm Önizleme Izgarası
+// =========================================================================
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NotebookPageGridOverlay(
+    meta: InfiniteNotebookMeta,
+    content: InfiniteNotebookContent,
+    layerOrder: List<ContentLayer>,
+    slices: List<NotebookPageSlice>,
+    activePageIndex: Int,
+    onSelectSlice: (NotebookPageSlice) -> Unit,
+    onClose: () -> Unit
+) {
+    val safeSlices = remember(slices) {
+        if (slices.isNotEmpty()) slices
+        else listOf(NotebookPageSlice(0, 0f, InfiniteNotebookPdfExporter.USABLE_HEIGHT_NORM))
+    }
+    val safeActiveIdx = activePageIndex.coerceIn(0, safeSlices.lastIndex)
+
+    // Önizleme bitmap önbelleği yalnızca ızgara açıkken yaşar ve içerik/tema/katman değişiminde yenilenir.
+    val thumbCache = remember(meta, content, layerOrder) {
+        object : LruCache<Int, Bitmap>(16 * 1024) {
+            override fun sizeOf(key: Int, value: Bitmap): Int =
+                (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+    DisposableEffect(thumbCache) {
+        onDispose { thumbCache.evictAll() }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF121216))
+    ) {
+        val defaultCols = when {
+            maxWidth >= 700.dp -> 4
+            maxWidth >= 460.dp -> 3
+            else -> 2
+        }
+        val columnOptions = if (maxWidth >= 520.dp) listOf(2, 3, 4, 5) else listOf(2, 3, 4)
+        var columnCount by rememberSaveable { mutableIntStateOf(defaultCols) }
+        val safeCols = columnCount.coerceIn(columnOptions.first(), columnOptions.last())
+        val initialFirstIdx = (safeActiveIdx - safeCols).coerceAtLeast(0)
+        val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = initialFirstIdx)
+
+        Scaffold(
+            containerColor = Color(0xFF121216),
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = Color(0xFF1A1B20),
+                        titleContentColor = Color.White
+                    ),
+                    navigationIcon = {
+                        TextButton(onClick = onClose) {
+                            Text("←", color = Color.White, fontSize = 20.sp)
+                        }
+                    },
+                    title = {
+                        Column {
+                            Text(
+                                text = "Sayfa Önizleme",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${safeSlices.size} sayfa • Şu an ${safeActiveIdx + 1}. sayfadasın",
+                                fontSize = 11.sp,
+                                color = Color(0xFF9E9EA8),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    },
+                    actions = {
+                        columnOptions.forEach { cols ->
+                            val selected = safeCols == cols
+                            Surface(
+                                color = if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.08f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .padding(horizontal = 3.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { columnCount = cols }
+                            ) {
+                                Text(
+                                    text = "$cols",
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                )
+            }
+        ) { innerPadding ->
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Fixed(safeCols),
+                contentPadding = PaddingValues(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                items(
+                    items = safeSlices,
+                    key = { it.pageIndex }
+                ) { slice ->
+                    NotebookPageGridCell(
+                        meta = meta,
+                        content = content,
+                        layerOrder = layerOrder,
+                        slice = slice,
+                        isCurrent = slice.pageIndex == safeActiveIdx,
+                        thumbCache = thumbCache,
+                        onClick = { onSelectSlice(slice) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NotebookPageGridCell(
+    meta: InfiniteNotebookMeta,
+    content: InfiniteNotebookContent,
+    layerOrder: List<ContentLayer>,
+    slice: NotebookPageSlice,
+    isCurrent: Boolean,
+    thumbCache: LruCache<Int, Bitmap>,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    var thumb by remember(thumbCache, slice.pageIndex, slice.topNorm, slice.bottomNorm) {
+        mutableStateOf(thumbCache.get(slice.pageIndex))
+    }
+
+    LaunchedEffect(thumbCache, slice.pageIndex, slice.topNorm, slice.bottomNorm) {
+        if (thumb == null) {
+            val rendered = withContext(Dispatchers.Default) {
+                InfiniteNotebookPdfExporter.renderPageSliceBitmap(
+                    context = context,
+                    meta = meta,
+                    content = content,
+                    layerOrder = layerOrder,
+                    slice = slice,
+                    widthPx = 384
+                )
+            }
+            thumbCache.put(slice.pageIndex, rendered)
+            thumb = rendered
+        }
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1D1F26)),
+        border = if (isCurrent) {
+            BorderStroke(2.5.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+        },
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier.padding(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(InfiniteNotebookPdfExporter.A4_ASPECT_RATIO)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(meta.paperTheme.bgArgb)),
+                contentAlignment = Alignment.Center
+            ) {
+                val bmp = thumb
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Sayfa ${slice.pageIndex + 1}",
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                if (isCurrent) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.92f),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp)
+                    ) {
+                        Text(
+                            text = "Aktif",
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Sayfa ${slice.pageIndex + 1}",
+                color = if (isCurrent) MaterialTheme.colorScheme.primary else Color(0xFFD0D0DA),
+                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                fontSize = 12.sp
+            )
+        }
+    }
 }

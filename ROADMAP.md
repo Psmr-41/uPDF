@@ -13,7 +13,7 @@
 - [ ] Hayalet Notlar — Aşama 1: Sonsuz Not Defteri içinde numaralı slayt kartları (serbest numara atlama, isteğe bağlı silik referans görsel, ayrı sayfa PDF çıktısı)
 - [ ] Hayalet Notlar — Aşama 2: Gerçek PDF ile eşleştirme (ek sayfa olarak gömme veya katman olarak aktarma) ve mevcut PDF sayfalarına bağlı hayalet not yaprağı
 - [x] Xodo tarzı çoklu sayfa sığdırma modu (önce yatay ekranlar için yan yana 2 sayfa, sonra çoklu sığdırma seçenekleri)
-- [ ] Sonsuz Not Defteri için çoklu sayfa / bölüm önizleme ızgarası
+- [x] Sonsuz Not Defteri için çoklu sayfa / bölüm önizleme ızgarası
 
 ## Faz 4 — Altyapı Temizliği ve Ekstralar
 - [ ] Silinen görsel notlarının `pdf_overlay_images/` altından disk temizliği
