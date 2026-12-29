@@ -50,8 +50,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
@@ -291,170 +289,353 @@ sealed class AnnotationAction {
 }
 
 object AnnotationStore {
-    private fun fileForUri(context: Context, uriString: String): File {
-        val dir = File(context.filesDir, "pdf_annotations").apply { mkdirs() }
+    const val STORAGE_DIR_NAME = "pdf_annotations"
+
+    fun storageFileName(uriString: String): String = "ink_${sha256Hex(uriString)}.json"
+
+    fun legacyStorageFileName(uriString: String): String {
         val hash = uriString.hashCode().toUInt().toString(16)
-        return File(dir, "ink_$hash.json")
+        return "ink_$hash.json"
+    }
+
+    internal fun storageDir(context: Context): File =
+        File(context.filesDir, STORAGE_DIR_NAME).apply { mkdirs() }
+
+    fun serializeToJsonString(snapshot: DocumentAnnotations): String {
+        val pagesObj = LinkedHashMap<String, Any?>()
+        snapshot.strokesByPage.entries.sortedBy { it.key }.forEach { (pageIdx, strokes) ->
+            if (strokes.isNotEmpty()) {
+                val arr = strokes.map { s ->
+                    val ptsArr = ArrayList<Double>(s.points.size * 2)
+                    val savePressure = s.tool == StrokeToolType.PEN &&
+                            (s.penStyle == PenStyle.FOUNTAIN || s.penStyle == PenStyle.PENCIL)
+                    val prArr = if (savePressure) ArrayList<Double>(s.points.size) else null
+                    s.points.forEach { pt ->
+                        ptsArr.add(((pt.x * 10000f).toInt()) / 10000.0)
+                        ptsArr.add(((pt.y * 10000f).toInt()) / 10000.0)
+                        prArr?.add(((pt.pressure * 100f).toInt()) / 100.0)
+                    }
+                    LinkedHashMap<String, Any?>().apply {
+                        put("id", s.id)
+                        put("t", s.tool.name)
+                        if (s.tool == StrokeToolType.PEN && s.penStyle != PenStyle.BALLPOINT) {
+                            put("ps", s.penStyle.name)
+                        }
+                        put("c", s.colorArgb)
+                        put("w", s.widthNorm.toDouble())
+                        put("p", ptsArr)
+                        if (prArr != null) put("pr", prArr)
+                    }
+                }
+                pagesObj[pageIdx.toString()] = arr
+            }
+        }
+
+        val textsObj = LinkedHashMap<String, Any?>()
+        snapshot.textNotesByPage.entries.sortedBy { it.key }.forEach { (pageIdx, list) ->
+            if (list.isNotEmpty()) {
+                val arr = list.map { n ->
+                    LinkedHashMap<String, Any?>().apply {
+                        put("id", n.id)
+                        put("x", n.xNorm.toDouble())
+                        put("y", n.yNorm.toDouble())
+                        put("w", n.widthNorm.toDouble())
+                        put("txt", n.text)
+                        put("f", n.fontId)
+                        put("fs", n.fontSizeNorm.toDouble())
+                        put("c", n.colorArgb)
+                        put("bg", n.bgColorArgb)
+                        put("b", n.bold)
+                        put("i", n.italic)
+                        put("u", n.underline)
+                        put("al", n.alignment.name)
+                        if (abs(n.rotationDeg) > 0.05f) put("rot", n.rotationDeg.toDouble())
+                    }
+                }
+                textsObj[pageIdx.toString()] = arr
+            }
+        }
+
+        val imagesObj = LinkedHashMap<String, Any?>()
+        snapshot.imageNotesByPage.entries.sortedBy { it.key }.forEach { (pageIdx, list) ->
+            if (list.isNotEmpty()) {
+                val arr = list.map { img ->
+                    LinkedHashMap<String, Any?>().apply {
+                        put("id", img.id)
+                        put("x", img.xNorm.toDouble())
+                        put("y", img.yNorm.toDouble())
+                        put("w", img.widthNorm.toDouble())
+                        put("h", img.heightNorm.toDouble())
+                        put("rot", img.rotationDeg.toDouble())
+                        put("fp", img.filePath)
+                        if (img.cropLeft > 0.001f) put("cl", img.cropLeft.toDouble())
+                        if (img.cropTop > 0.001f) put("ct", img.cropTop.toDouble())
+                        if (img.cropRight < 0.999f) put("cr", img.cropRight.toDouble())
+                        if (img.cropBottom < 0.999f) put("cb", img.cropBottom.toDouble())
+                        if (img.opacity < 0.999f) put("op", img.opacity.toDouble())
+                    }
+                }
+                imagesObj[pageIdx.toString()] = arr
+            }
+        }
+
+        val tapesObj = LinkedHashMap<String, Any?>()
+        snapshot.studyTapesByPage.entries.sortedBy { it.key }.forEach { (pageIdx, list) ->
+            if (list.isNotEmpty()) {
+                val arr = list.map { tp ->
+                    LinkedHashMap<String, Any?>().apply {
+                        put("id", tp.id)
+                        put("x", tp.xNorm.toDouble())
+                        put("y", tp.yNorm.toDouble())
+                        put("w", tp.widthNorm.toDouble())
+                        put("h", tp.heightNorm.toDouble())
+                        put("c", tp.colorArgb)
+                        if (abs(tp.rotationDeg) > 0.05f) put("rot", tp.rotationDeg.toDouble())
+                        if (tp.opacity < 0.999f) put("op", tp.opacity.toDouble())
+                    }
+                }
+                tapesObj[pageIdx.toString()] = arr
+            }
+        }
+
+        val root = LinkedHashMap<String, Any?>().apply {
+            put("v", 5)
+            put("pages", pagesObj)
+            put("texts", textsObj)
+            put("images", imagesObj)
+            put("tapes", tapesObj)
+        }
+        return SimpleJsonCodec.encode(root)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun deserializeFromJsonString(
+        rawJson: String,
+        verifyImageFilesExist: Boolean = true
+    ): DocumentAnnotations {
+        val root = SimpleJsonCodec.decodeStrict(rawJson) as? Map<String, Any?>
+            ?: throw IllegalArgumentException("Annotation JSON kökü nesne değil")
+
+        val strokesMap = HashMap<Int, List<InkStroke>>()
+        (root["pages"] as? Map<String, Any?>)?.forEach { (key, rawArr) ->
+            val pageIdx = key.toIntOrNull() ?: return@forEach
+            val arr = rawArr as? List<Any?> ?: return@forEach
+            val strokes = ArrayList<InkStroke>(arr.size)
+            for (rawItem in arr) {
+                val sObj = rawItem as? Map<String, Any?> ?: continue
+                val tool = if (sObj.jsonStr("t", "PEN") == "HIGHLIGHTER") {
+                    StrokeToolType.HIGHLIGHTER
+                } else {
+                    StrokeToolType.PEN
+                }
+                val penStyle = PenStyle.fromName(sObj.jsonStr("ps", "").ifBlank { null })
+                val ptsArr = sObj["p"] as? List<Any?> ?: continue
+                val prArr = sObj["pr"] as? List<Any?>
+                val pts = ArrayList<NormPoint>(ptsArr.size / 2)
+                var j = 0
+                var ptIdx = 0
+                while (j + 1 < ptsArr.size) {
+                    val px = (ptsArr[j] as? Number)?.toFloat() ?: break
+                    val py = (ptsArr[j + 1] as? Number)?.toFloat() ?: break
+                    val pr = if (prArr != null && ptIdx < prArr.size) {
+                        ((prArr[ptIdx] as? Number)?.toFloat() ?: 0.5f).coerceIn(0.05f, 1f)
+                    } else 0.5f
+                    pts.add(NormPoint(x = px, y = py, pressure = pr))
+                    j += 2
+                    ptIdx++
+                }
+                if (pts.isNotEmpty()) {
+                    strokes.add(
+                        InkStroke(
+                            id = sObj.jsonLong("id", nextUniqueId()),
+                            tool = tool,
+                            penStyle = penStyle,
+                            colorArgb = sObj.jsonInt("c", DefaultDrawingPresets.penColors[0]),
+                            widthNorm = sObj.jsonFloat("w", 0.004f),
+                            points = pts
+                        )
+                    )
+                }
+            }
+            if (strokes.isNotEmpty()) strokesMap[pageIdx] = strokes
+        }
+
+        val textsMap = HashMap<Int, List<TextNoteItem>>()
+        (root["texts"] as? Map<String, Any?>)?.forEach { (key, rawArr) ->
+            val pageIdx = key.toIntOrNull() ?: return@forEach
+            val arr = rawArr as? List<Any?> ?: return@forEach
+            val list = ArrayList<TextNoteItem>(arr.size)
+            for (rawItem in arr) {
+                val o = rawItem as? Map<String, Any?> ?: continue
+                val txt = o.jsonStr("txt", "")
+                if (txt.isNotEmpty()) {
+                    list.add(
+                        TextNoteItem(
+                            id = o.jsonLong("id", nextUniqueId()),
+                            xNorm = o.jsonFloat("x", 0.1f),
+                            yNorm = o.jsonFloat("y", 0.1f),
+                            widthNorm = o.jsonFloat("w", 0.42f),
+                            text = txt,
+                            fontId = o.jsonStr("f", CustomFontStore.FONT_SANS),
+                            fontSizeNorm = o.jsonFloat("fs", 0.026f),
+                            colorArgb = o.jsonInt("c", OverlayPalettes.textColors[0]),
+                            bgColorArgb = o.jsonInt("bg", OverlayPalettes.textBgColors[1]),
+                            bold = o.jsonBool("b", false),
+                            italic = o.jsonBool("i", false),
+                            underline = o.jsonBool("u", false),
+                            alignment = TextAlignOption.fromName(o.jsonStr("al", "").ifBlank { null }),
+                            rotationDeg = o.jsonFloat("rot", 0f)
+                        )
+                    )
+                }
+            }
+            if (list.isNotEmpty()) textsMap[pageIdx] = list
+        }
+
+        val imagesMap = HashMap<Int, List<ImageNoteItem>>()
+        (root["images"] as? Map<String, Any?>)?.forEach { (key, rawArr) ->
+            val pageIdx = key.toIntOrNull() ?: return@forEach
+            val arr = rawArr as? List<Any?> ?: return@forEach
+            val list = ArrayList<ImageNoteItem>(arr.size)
+            for (rawItem in arr) {
+                val o = rawItem as? Map<String, Any?> ?: continue
+                val path = o.jsonStr("fp", "")
+                if (path.isNotEmpty() && (!verifyImageFilesExist || File(path).exists())) {
+                    list.add(
+                        ImageNoteItem(
+                            id = o.jsonLong("id", nextUniqueId()),
+                            xNorm = o.jsonFloat("x", 0.1f),
+                            yNorm = o.jsonFloat("y", 0.1f),
+                            widthNorm = o.jsonFloat("w", 0.35f),
+                            heightNorm = o.jsonFloat("h", 0.25f),
+                            rotationDeg = o.jsonFloat("rot", 0f),
+                            filePath = path,
+                            cropLeft = o.jsonFloat("cl", 0f).coerceIn(0f, 0.9f),
+                            cropTop = o.jsonFloat("ct", 0f).coerceIn(0f, 0.9f),
+                            cropRight = o.jsonFloat("cr", 1f).coerceIn(0.1f, 1f),
+                            cropBottom = o.jsonFloat("cb", 1f).coerceIn(0.1f, 1f),
+                            opacity = o.jsonFloat("op", 1f).coerceIn(0.15f, 1f)
+                        )
+                    )
+                }
+            }
+            if (list.isNotEmpty()) imagesMap[pageIdx] = list
+        }
+
+        val tapesMap = HashMap<Int, List<StudyTapeItem>>()
+        (root["tapes"] as? Map<String, Any?>)?.forEach { (key, rawArr) ->
+            val pageIdx = key.toIntOrNull() ?: return@forEach
+            val arr = rawArr as? List<Any?> ?: return@forEach
+            val list = ArrayList<StudyTapeItem>(arr.size)
+            for (rawItem in arr) {
+                val o = rawItem as? Map<String, Any?> ?: continue
+                list.add(
+                    StudyTapeItem(
+                        id = o.jsonLong("id", nextUniqueId()),
+                        xNorm = o.jsonFloat("x", 0.1f),
+                        yNorm = o.jsonFloat("y", 0.1f),
+                        widthNorm = o.jsonFloat("w", 0.22f),
+                        heightNorm = o.jsonFloat("h", 0.05f),
+                        colorArgb = o.jsonInt("c", OverlayPalettes.tapeColors[0]),
+                        rotationDeg = o.jsonFloat("rot", 0f),
+                        opacity = o.jsonFloat("op", 1f).coerceIn(0.35f, 1f)
+                    )
+                )
+            }
+            if (list.isNotEmpty()) tapesMap[pageIdx] = list
+        }
+
+        return DocumentAnnotations(strokesMap, textsMap, imagesMap, tapesMap)
+    }
+
+    private fun tryReadFile(
+        file: File,
+        verifyImageFilesExist: Boolean
+    ): DocumentAnnotations? {
+        if (!file.exists() || file.length() <= 0L) return null
+        return runCatching {
+            deserializeFromJsonString(file.readText(Charsets.UTF_8), verifyImageFilesExist)
+        }.getOrNull()
+    }
+
+    private fun verifyPersistedFile(file: File): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
+        return runCatching {
+            val parsed = SimpleJsonCodec.decodeStrict(file.readText(Charsets.UTF_8))
+            parsed is Map<*, *> && parsed.containsKey("v")
+        }.getOrDefault(false)
+    }
+
+    fun loadFromDir(
+        dir: File,
+        uriString: String,
+        verifyImageFilesExist: Boolean = true
+    ): DocumentAnnotations {
+        val shaFile = File(dir, storageFileName(uriString))
+        tryReadFile(shaFile, verifyImageFilesExist)?.let { return it }
+
+        val legacyFile = File(dir, legacyStorageFileName(uriString))
+        if (legacyFile != shaFile) {
+            tryReadFile(legacyFile, verifyImageFilesExist)?.let { return it }
+        }
+        return DocumentAnnotations()
+    }
+
+    fun saveToDir(
+        dir: File,
+        uriString: String,
+        snapshot: DocumentAnnotations
+    ): Boolean {
+        val shaFile = File(dir, storageFileName(uriString))
+        val legacyFile = File(dir, legacyStorageFileName(uriString))
+
+        val isEmptyAll = snapshot.strokesByPage.values.all { it.isEmpty() } &&
+                snapshot.textNotesByPage.values.all { it.isEmpty() } &&
+                snapshot.imageNotesByPage.values.all { it.isEmpty() } &&
+                snapshot.studyTapesByPage.values.all { it.isEmpty() }
+
+        if (isEmptyAll) {
+            if (shaFile.exists()) runCatching { shaFile.delete() }
+            if (legacyFile != shaFile && legacyFile.exists()) runCatching { legacyFile.delete() }
+            return true
+        }
+
+        if (!dir.exists() && !dir.mkdirs()) return false
+        if (!dir.isDirectory) return false
+
+        val jsonText = serializeToJsonString(snapshot)
+        val tmpFile = File(dir, "${shaFile.name}.tmp")
+        val written = runCatching {
+            tmpFile.writeText(jsonText, Charsets.UTF_8)
+            tmpFile.exists() && tmpFile.length() > 0L
+        }.getOrDefault(false)
+
+        if (!written) {
+            runCatching { tmpFile.delete() }
+            return false
+        }
+
+        val moved = tmpFile.renameTo(shaFile) || runCatching {
+            tmpFile.copyTo(shaFile, overwrite = true)
+            tmpFile.delete()
+            true
+        }.getOrDefault(false)
+
+        if (!moved) {
+            runCatching { tmpFile.delete() }
+            return false
+        }
+
+        val verified = verifyPersistedFile(shaFile)
+        if (verified && legacyFile != shaFile && legacyFile.exists()) {
+            runCatching { legacyFile.delete() }
+        }
+        return verified
     }
 
     suspend fun load(context: Context, uriString: String): DocumentAnnotations =
         withContext(Dispatchers.IO) {
-            val file = fileForUri(context, uriString)
-            if (!file.exists() || file.length() == 0L) return@withContext DocumentAnnotations()
-            runCatching {
-                val root = JSONObject(file.readText(Charsets.UTF_8))
-
-                val strokesMap = HashMap<Int, List<InkStroke>>()
-                root.optJSONObject("pages")?.let { pagesObj ->
-                    val keys = pagesObj.keys()
-                    while (keys.hasNext()) {
-                        val key = keys.next()
-                        val pageIdx = key.toIntOrNull() ?: continue
-                        val arr = pagesObj.optJSONArray(key) ?: continue
-                        val strokes = ArrayList<InkStroke>(arr.length())
-                        for (i in 0 until arr.length()) {
-                            val sObj = arr.getJSONObject(i)
-                            val tool = if (sObj.optString("t", "PEN") == "HIGHLIGHTER") {
-                                StrokeToolType.HIGHLIGHTER
-                            } else {
-                                StrokeToolType.PEN
-                            }
-                            val penStyle = PenStyle.fromName(sObj.optString("ps", null))
-                            val ptsArr = sObj.optJSONArray("p") ?: continue
-                            val prArr = sObj.optJSONArray("pr")
-                            val pts = ArrayList<NormPoint>(ptsArr.length() / 2)
-                            var j = 0
-                            var ptIdx = 0
-                            while (j + 1 < ptsArr.length()) {
-                                val pr = if (prArr != null && ptIdx < prArr.length()) {
-                                    prArr.optDouble(ptIdx, 0.5).toFloat().coerceIn(0.05f, 1f)
-                                } else 0.5f
-                                pts.add(
-                                    NormPoint(
-                                        x = ptsArr.getDouble(j).toFloat(),
-                                        y = ptsArr.getDouble(j + 1).toFloat(),
-                                        pressure = pr
-                                    )
-                                )
-                                j += 2
-                                ptIdx++
-                            }
-                            if (pts.isNotEmpty()) {
-                                strokes.add(
-                                    InkStroke(
-                                        id = sObj.optLong("id", nextUniqueId()),
-                                        tool = tool,
-                                        penStyle = penStyle,
-                                        colorArgb = sObj.optInt("c", DefaultDrawingPresets.penColors[0]),
-                                        widthNorm = sObj.optDouble("w", 0.004).toFloat(),
-                                        points = pts
-                                    )
-                                )
-                            }
-                        }
-                        if (strokes.isNotEmpty()) strokesMap[pageIdx] = strokes
-                    }
-                }
-
-                val textsMap = HashMap<Int, List<TextNoteItem>>()
-                root.optJSONObject("texts")?.let { textsObj ->
-                    val keys = textsObj.keys()
-                    while (keys.hasNext()) {
-                        val key = keys.next()
-                        val pageIdx = key.toIntOrNull() ?: continue
-                        val arr = textsObj.optJSONArray(key) ?: continue
-                        val list = ArrayList<TextNoteItem>(arr.length())
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            val txt = o.optString("txt", "")
-                            if (txt.isNotEmpty()) {
-                                list.add(
-                                    TextNoteItem(
-                                        id = o.optLong("id", nextUniqueId()),
-                                        xNorm = o.optDouble("x", 0.1).toFloat(),
-                                        yNorm = o.optDouble("y", 0.1).toFloat(),
-                                        widthNorm = o.optDouble("w", 0.42).toFloat(),
-                                        text = txt,
-                                        fontId = o.optString("f", CustomFontStore.FONT_SANS),
-                                        fontSizeNorm = o.optDouble("fs", 0.026).toFloat(),
-                                        colorArgb = o.optInt("c", OverlayPalettes.textColors[0]),
-                                        bgColorArgb = o.optInt("bg", OverlayPalettes.textBgColors[1]),
-                                        bold = o.optBoolean("b", false),
-                                        italic = o.optBoolean("i", false),
-                                        underline = o.optBoolean("u", false),
-                                        alignment = TextAlignOption.fromName(o.optString("al", null)),
-                                        rotationDeg = o.optDouble("rot", 0.0).toFloat()
-                                    )
-                                )
-                            }
-                        }
-                        if (list.isNotEmpty()) textsMap[pageIdx] = list
-                    }
-                }
-
-                val imagesMap = HashMap<Int, List<ImageNoteItem>>()
-                root.optJSONObject("images")?.let { imgsObj ->
-                    val keys = imgsObj.keys()
-                    while (keys.hasNext()) {
-                        val key = keys.next()
-                        val pageIdx = key.toIntOrNull() ?: continue
-                        val arr = imgsObj.optJSONArray(key) ?: continue
-                        val list = ArrayList<ImageNoteItem>(arr.length())
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            val path = o.optString("fp", "")
-                            if (path.isNotEmpty() && File(path).exists()) {
-                                list.add(
-                                    ImageNoteItem(
-                                        id = o.optLong("id", nextUniqueId()),
-                                        xNorm = o.optDouble("x", 0.1).toFloat(),
-                                        yNorm = o.optDouble("y", 0.1).toFloat(),
-                                        widthNorm = o.optDouble("w", 0.35).toFloat(),
-                                        heightNorm = o.optDouble("h", 0.25).toFloat(),
-                                        rotationDeg = o.optDouble("rot", 0.0).toFloat(),
-                                        filePath = path,
-                                        cropLeft = o.optDouble("cl", 0.0).toFloat().coerceIn(0f, 0.9f),
-                                        cropTop = o.optDouble("ct", 0.0).toFloat().coerceIn(0f, 0.9f),
-                                        cropRight = o.optDouble("cr", 1.0).toFloat().coerceIn(0.1f, 1f),
-                                        cropBottom = o.optDouble("cb", 1.0).toFloat().coerceIn(0.1f, 1f),
-                                        opacity = o.optDouble("op", 1.0).toFloat().coerceIn(0.15f, 1f)
-                                    )
-                                )
-                            }
-                        }
-                        if (list.isNotEmpty()) imagesMap[pageIdx] = list
-                    }
-                }
-
-                val tapesMap = HashMap<Int, List<StudyTapeItem>>()
-                root.optJSONObject("tapes")?.let { tapesObj ->
-                    val keys = tapesObj.keys()
-                    while (keys.hasNext()) {
-                        val key = keys.next()
-                        val pageIdx = key.toIntOrNull() ?: continue
-                        val arr = tapesObj.optJSONArray(key) ?: continue
-                        val list = ArrayList<StudyTapeItem>(arr.length())
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            list.add(
-                                StudyTapeItem(
-                                    id = o.optLong("id", nextUniqueId()),
-                                    xNorm = o.optDouble("x", 0.1).toFloat(),
-                                    yNorm = o.optDouble("y", 0.1).toFloat(),
-                                    widthNorm = o.optDouble("w", 0.22).toFloat(),
-                                    heightNorm = o.optDouble("h", 0.05).toFloat(),
-                                    colorArgb = o.optInt("c", OverlayPalettes.tapeColors[0]),
-                                    rotationDeg = o.optDouble("rot", 0.0).toFloat(),
-                                    opacity = o.optDouble("op", 1.0).toFloat().coerceIn(0.35f, 1f)
-                                )
-                            )
-                        }
-                        if (list.isNotEmpty()) tapesMap[pageIdx] = list
-                    }
-                }
-
-                DocumentAnnotations(strokesMap, textsMap, imagesMap, tapesMap)
-            }.getOrDefault(DocumentAnnotations())
+            loadFromDir(storageDir(context), uriString, verifyImageFilesExist = true)
         }
 
     suspend fun save(
@@ -462,138 +643,10 @@ object AnnotationStore {
         uriString: String,
         snapshot: DocumentAnnotations
     ) = withContext(Dispatchers.IO) {
-        val file = fileForUri(context, uriString)
         runCatching {
-            val isEmptyAll = snapshot.strokesByPage.values.all { it.isEmpty() } &&
-                    snapshot.textNotesByPage.values.all { it.isEmpty() } &&
-                    snapshot.imageNotesByPage.values.all { it.isEmpty() } &&
-                    snapshot.studyTapesByPage.values.all { it.isEmpty() }
-
-            if (isEmptyAll) {
-                if (file.exists()) file.delete()
-                return@runCatching
-            }
-
-            val pagesObj = JSONObject()
-            snapshot.strokesByPage.forEach { (pageIdx, strokes) ->
-                if (strokes.isNotEmpty()) {
-                    val arr = JSONArray()
-                    strokes.forEach { s ->
-                        val ptsArr = JSONArray()
-                        val savePressure = s.tool == StrokeToolType.PEN &&
-                                (s.penStyle == PenStyle.FOUNTAIN || s.penStyle == PenStyle.PENCIL)
-                        val prArr = if (savePressure) JSONArray() else null
-                        s.points.forEach { pt ->
-                            ptsArr.put(((pt.x * 10000f).toInt()) / 10000.0)
-                            ptsArr.put(((pt.y * 10000f).toInt()) / 10000.0)
-                            prArr?.put(((pt.pressure * 100f).toInt()) / 100.0)
-                        }
-                        arr.put(
-                            JSONObject().apply {
-                                put("id", s.id)
-                                put("t", s.tool.name)
-                                if (s.tool == StrokeToolType.PEN && s.penStyle != PenStyle.BALLPOINT) {
-                                    put("ps", s.penStyle.name)
-                                }
-                                put("c", s.colorArgb)
-                                put("w", s.widthNorm.toDouble())
-                                put("p", ptsArr)
-                                if (prArr != null) put("pr", prArr)
-                            }
-                        )
-                    }
-                    pagesObj.put(pageIdx.toString(), arr)
-                }
-            }
-
-            val textsObj = JSONObject()
-            snapshot.textNotesByPage.forEach { (pageIdx, list) ->
-                if (list.isNotEmpty()) {
-                    val arr = JSONArray()
-                    list.forEach { n ->
-                        arr.put(
-                            JSONObject().apply {
-                                put("id", n.id)
-                                put("x", n.xNorm.toDouble())
-                                put("y", n.yNorm.toDouble())
-                                put("w", n.widthNorm.toDouble())
-                                put("txt", n.text)
-                                put("f", n.fontId)
-                                put("fs", n.fontSizeNorm.toDouble())
-                                put("c", n.colorArgb)
-                                put("bg", n.bgColorArgb)
-                                put("b", n.bold)
-                                put("i", n.italic)
-                                put("u", n.underline)
-                                put("al", n.alignment.name)
-                                if (abs(n.rotationDeg) > 0.05f) put("rot", n.rotationDeg.toDouble())
-                            }
-                        )
-                    }
-                    textsObj.put(pageIdx.toString(), arr)
-                }
-            }
-
-            val imagesObj = JSONObject()
-            snapshot.imageNotesByPage.forEach { (pageIdx, list) ->
-                if (list.isNotEmpty()) {
-                    val arr = JSONArray()
-                    list.forEach { img ->
-                        arr.put(
-                            JSONObject().apply {
-                                put("id", img.id)
-                                put("x", img.xNorm.toDouble())
-                                put("y", img.yNorm.toDouble())
-                                put("w", img.widthNorm.toDouble())
-                                put("h", img.heightNorm.toDouble())
-                                put("rot", img.rotationDeg.toDouble())
-                                put("fp", img.filePath)
-                                if (img.cropLeft > 0.001f) put("cl", img.cropLeft.toDouble())
-                                if (img.cropTop > 0.001f) put("ct", img.cropTop.toDouble())
-                                if (img.cropRight < 0.999f) put("cr", img.cropRight.toDouble())
-                                if (img.cropBottom < 0.999f) put("cb", img.cropBottom.toDouble())
-                                if (img.opacity < 0.999f) put("op", img.opacity.toDouble())
-                            }
-                        )
-                    }
-                    imagesObj.put(pageIdx.toString(), arr)
-                }
-            }
-
-            val tapesObj = JSONObject()
-            snapshot.studyTapesByPage.forEach { (pageIdx, list) ->
-                if (list.isNotEmpty()) {
-                    val arr = JSONArray()
-                    list.forEach { tp ->
-                        arr.put(
-                            JSONObject().apply {
-                                put("id", tp.id)
-                                put("x", tp.xNorm.toDouble())
-                                put("y", tp.yNorm.toDouble())
-                                put("w", tp.widthNorm.toDouble())
-                                put("h", tp.heightNorm.toDouble())
-                                put("c", tp.colorArgb)
-                                if (abs(tp.rotationDeg) > 0.05f) put("rot", tp.rotationDeg.toDouble())
-                                if (tp.opacity < 0.999f) put("op", tp.opacity.toDouble())
-                            }
-                        )
-                    }
-                    tapesObj.put(pageIdx.toString(), arr)
-                }
-            }
-
-            val root = JSONObject().apply {
-                put("v", 5)
-                put("pages", pagesObj)
-                put("texts", textsObj)
-                put("images", imagesObj)
-                put("tapes", tapesObj)
-            }
-            val tmpFile = File(file.parentFile, "${file.name}.tmp")
-            tmpFile.writeText(root.toString(), Charsets.UTF_8)
-            if (file.exists()) file.delete()
-            tmpFile.renameTo(file)
+            saveToDir(storageDir(context), uriString, snapshot)
         }
+        Unit
     }
 }
 

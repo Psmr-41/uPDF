@@ -109,6 +109,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -785,6 +786,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             enqueueExternalIntent(intent)
+            lifecycleScope.launch {
+                OverlayImageGarbageCollector.runOnColdStartOnce(applicationContext)
+            }
         }
         enableEdgeToEdge()
         setContent {
