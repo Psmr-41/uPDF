@@ -568,7 +568,7 @@ private fun extractViewPdfUri(intent: Intent?): Uri? {
     return if (scheme == ContentResolver.SCHEME_CONTENT || scheme == ContentResolver.SCHEME_FILE) uri else null
 }
 
-private fun openPdfFileDescriptor(context: Context, uri: Uri): ParcelFileDescriptor {
+internal fun openPdfFileDescriptor(context: Context, uri: Uri): ParcelFileDescriptor {
     if (uri.scheme.equals(ContentResolver.SCHEME_FILE, ignoreCase = true)) {
         val path = uri.path ?: throw IllegalStateException("PDF dosya yolu geçersiz.")
         val file = File(path)
@@ -1270,6 +1270,11 @@ fun TipPdfApp(
                     activeNotebookId = null
                     notebooks = InfiniteNotebookStore.loadList(context)
                 },
+                recentPdfs = recentPdfs,
+                onOpenPdfAtPage = { uri, title, pageIdx ->
+                    notebooks = InfiniteNotebookStore.loadList(context)
+                    openPdfUri(uri, startPage = pageIdx, knownTitle = title)
+                },
                 immersiveMode = viewerSettings.immersiveMode,
                 keepScreenOn = viewerSettings.keepScreenOn
             )
@@ -1774,6 +1779,7 @@ private fun PdfReaderScreen(
     val pdfUri = remember(uriString) { Uri.parse(uriString) }
 
     val annotationState = rememberPdfAnnotationState(uriString)
+    val ghostSheetState = rememberPdfGhostSheetState(uriString)
     val stylusTracker = remember { StylusTracker() }
     val pageLocator = remember { ViewportPageLocator() }
 
@@ -1820,6 +1826,9 @@ private fun PdfReaderScreen(
     var showPageGrid by remember { mutableStateOf(false) }
     var showClearPageDialog by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showSourceNotebookPicker by remember { mutableStateOf(false) }
+    var pendingNotebookMatch by remember { mutableStateOf<Pair<InfiniteNotebookMeta, InfiniteNotebookContent>?>(null) }
+    var activeGhostSheetPage by rememberSaveable(uriString) { mutableStateOf<Int?>(null) }
     var isToolbarCollapsed by remember(uriString) { mutableStateOf(false) }
 
     val jumpRequests = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
@@ -1926,6 +1935,9 @@ private fun PdfReaderScreen(
                 !showClearPageDialog &&
                 !showExportDialog &&
                 !showLayerDialog &&
+                !showSourceNotebookPicker &&
+                pendingNotebookMatch == null &&
+                activeGhostSheetPage == null &&
                 cropEditRequest == null &&
                 textEditorRequest == null &&
                 editingColorSlot == null &&
@@ -1970,6 +1982,9 @@ private fun PdfReaderScreen(
                 showClearPageDialog ||
                 showExportDialog ||
                 showLayerDialog ||
+                showSourceNotebookPicker ||
+                pendingNotebookMatch != null ||
+                activeGhostSheetPage != null ||
                 cropEditRequest != null ||
                 textEditorRequest != null ||
                 editingColorSlot != null ||
@@ -2384,7 +2399,7 @@ private fun PdfReaderScreen(
 
         // Üst okuma menüsü
         val isCompactWidth = LocalConfiguration.current.screenWidthDp < COMPACT_SCREEN_WIDTH_DP
-        val isTopBarVisible = (showControls || controller == null) && !showPageGrid && activeTool == DrawingTool.NONE
+        val isTopBarVisible = (showControls || controller == null) && !showPageGrid && activeTool == DrawingTool.NONE && activeGhostSheetPage == null
         LaunchedEffect(isTopBarVisible, isCompactWidth) {
             if (!isTopBarVisible || !isCompactWidth) showOverflowMenu = false
         }
@@ -2499,6 +2514,36 @@ private fun PdfReaderScreen(
                                     )
                                     HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
                                     DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text("👻 Hayalet Yaprak (S.${currentPageIndex + 1})", color = Color.White)
+                                                if (ghostSheetState.hasSheetContent(currentPageIndex)) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(7.dp)
+                                                            .clip(CircleShape)
+                                                            .background(Color(0xFF40C4FF))
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            onSetShowControls(false)
+                                            activeGhostSheetPage = currentPageIndex
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("▦ Slayt Notu Aktar (Defterden)", color = Color.White) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showSourceNotebookPicker = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("⚙ Görünüm Ayarları", color = Color.White) },
                                         onClick = {
                                             showOverflowMenu = false
@@ -2544,6 +2589,32 @@ private fun PdfReaderScreen(
                             if (scale > 1.05f) {
                                 TextButton(onClick = { resetZoom() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("%100") }
                             }
+                            TextButton(
+                                onClick = { onSetShowControls(false); activeGhostSheetPage = currentPageIndex },
+                                contentPadding = PaddingValues(horizontal = 8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "👻 Yaprak",
+                                        fontSize = 13.sp,
+                                        fontWeight = if (ghostSheetState.hasSheetContent(currentPageIndex)) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                    if (ghostSheetState.hasSheetContent(currentPageIndex)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(0xFF40C4FF))
+                                        )
+                                    }
+                                }
+                            }
+                            TextButton(onClick = { showSourceNotebookPicker = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                Text("▦ Aktar", fontSize = 13.sp)
+                            }
                             TextButton(onClick = { showSettingsSheet = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("⚙", fontSize = 17.sp) }
                         }
                         FilledTonalButton(onClick = onPickNewPdf, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), modifier = Modifier.padding(end = 8.dp)) {
@@ -2554,7 +2625,7 @@ private fun PdfReaderScreen(
             )
         }
 
-        val isDrawingUiActive = controller != null && controller.pageCount > 0 && activeTool != DrawingTool.NONE && !showPageGrid
+        val isDrawingUiActive = controller != null && controller.pageCount > 0 && activeTool != DrawingTool.NONE && !showPageGrid && activeGhostSheetPage == null
         val restoreTabColorArgb = when (activeTool) {
             DrawingTool.PEN -> penColorArgb
             DrawingTool.HIGHLIGHTER -> highlighterColorArgb
@@ -2586,7 +2657,7 @@ private fun PdfReaderScreen(
                     canUndo = annotationState.canUndo,
                     canRedo = annotationState.canRedo,
                     hasStrokesOnCurrentPage = activeGroupPages.any { annotationState.hasStrokes(it) },
-                    hasAnyAnnotations = annotationState.hasAnyAnnotations(),
+                    hasAnyAnnotations = annotationState.hasAnyAnnotations() || ghostSheetState.hasAnySheetContent(),
                     hasAnyTapes = hasAnyTapes,
                     allTapesRevealed = allTapesRevealed,
                     currentPageIndex = currentPageIndex,
@@ -2687,6 +2758,8 @@ private fun PdfReaderScreen(
                     } else null,
                     canPrevPage = if (viewMode == ViewMode.MULTI_PAGE_FIT) activeGroupIndex > 0 else currentPageIndex > 0,
                     canNextPage = if (viewMode == ViewMode.MULTI_PAGE_FIT) activeGroupIndex < multiPageGroups.lastIndex else currentPageIndex < controller.pageCount - 1,
+                    onOpenGhostSheet = { activeGhostSheetPage = currentPageIndex },
+                    hasGhostSheetOnCurrentPage = ghostSheetState.hasSheetContent(currentPageIndex),
                     onCollapse = { isToolbarCollapsed = true }
                 )
             }
@@ -2708,7 +2781,7 @@ private fun PdfReaderScreen(
 
         // Alt hızlı sayfa gezinti çubuğu
         AnimatedVisibility(
-            visible = showControls && activeTool == DrawingTool.NONE && !showPageGrid && controller != null && controller.pageCount > 1,
+            visible = showControls && activeTool == DrawingTool.NONE && !showPageGrid && activeGhostSheetPage == null && controller != null && controller.pageCount > 1,
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter)
@@ -2736,7 +2809,7 @@ private fun PdfReaderScreen(
 
         // Sağ alt sayfa göstergesi
         if (controller != null && controller.pageCount > 0 && !showControls && !showPageGrid &&
-            activeTool == DrawingTool.NONE && viewerSettings.showCornerPageBadge
+            activeTool == DrawingTool.NONE && activeGhostSheetPage == null && viewerSettings.showCornerPageBadge
         ) {
             val badgeText = if (viewMode == ViewMode.MULTI_PAGE_FIT) {
                 formatMultiPageRangeShort(activeGroupPages, controller.pageCount)
@@ -2764,6 +2837,7 @@ private fun PdfReaderScreen(
                 PageGridOverlay(
                     controller = controller,
                     annotationState = annotationState,
+                    ghostSheetState = ghostSheetState,
                     currentPageIndex = currentPageIndex,
                     highlightedPages = activeGroupPages.toSet(),
                     darkMode = darkMode,
@@ -2829,12 +2903,36 @@ private fun PdfReaderScreen(
             )
         }
 
+        val ghostPage = activeGhostSheetPage
+        if (ghostPage != null && controller != null && controller.pageCount > 0) {
+            PdfGhostSheetOverlay(
+                controller = controller,
+                ghostSheetState = ghostSheetState,
+                pageIndex = ghostPage,
+                drawingConfig = drawingConfig,
+                darkMode = darkMode,
+                maxZoom = viewerSettings.maxZoom,
+                immersiveMode = viewerSettings.immersiveMode && !showExportDialog,
+                keepScreenOn = viewerSettings.keepScreenOn,
+                onUpdateDrawingConfig = onUpdateDrawingConfig,
+                onChangePage = { targetIdx ->
+                    val clamped = targetIdx.coerceIn(0, controller.pageCount - 1)
+                    activeGhostSheetPage = clamped
+                    resetZoom()
+                    jumpRequests.tryEmit(clamped)
+                },
+                onRequestExportPdf = { showExportDialog = true },
+                onClose = { activeGhostSheetPage = null }
+            )
+        }
+
         if (showExportDialog) {
             ExportAnnotatedPdfDialog(
                 sourceUri = pdfUri,
                 sourceTitle = title,
                 annotations = annotationState.snapshot(),
                 layerOrder = drawingConfig.layerOrder,
+                ghostSheets = ghostSheetState.snapshot(),
                 onDismiss = { showExportDialog = false },
                 onOpenExportedPdf = { uri, newTitle -> showExportDialog = false; onOpenExportedPdf(uri, newTitle) }
             )
@@ -2904,6 +3002,37 @@ private fun PdfReaderScreen(
                 onDismiss = { showSettingsSheet = false }
             )
         }
+
+        if (showSourceNotebookPicker && controller != null && controller.pageCount > 0) {
+            SourceNotebookPickerDialog(
+                onSelectNotebook = { nbMeta, nbContent ->
+                    showSourceNotebookPicker = false
+                    pendingNotebookMatch = nbMeta to nbContent
+                },
+                onDismiss = { showSourceNotebookPicker = false }
+            )
+        }
+
+        val nbMatch = pendingNotebookMatch
+        if (nbMatch != null && controller != null && controller.pageCount > 0) {
+            GhostSlidePdfMatchDialog(
+                notebookMeta = nbMatch.first,
+                notebookContent = nbMatch.second,
+                targetPdfUri = pdfUri,
+                targetPdfTitle = title,
+                layerOrder = drawingConfig.layerOrder,
+                livePdfAnnotationState = annotationState,
+                onDismiss = { pendingNotebookMatch = null },
+                onJumpOpenReaderToPage = { targetIdx ->
+                    resetZoom()
+                    jumpRequests.tryEmit(targetIdx)
+                },
+                onOpenExportedPdf = { uri, newTitle ->
+                    pendingNotebookMatch = null
+                    onOpenExportedPdf(uri, newTitle)
+                }
+            )
+        }
     }
 }
 
@@ -2912,6 +3041,7 @@ private fun PdfReaderScreen(
 private fun PageGridOverlay(
     controller: PdfController,
     annotationState: PdfAnnotationState,
+    ghostSheetState: PdfGhostSheetState,
     currentPageIndex: Int,
     highlightedPages: Set<Int> = setOf(currentPageIndex),
     darkMode: DarkMode,
@@ -2982,7 +3112,14 @@ private fun PageGridOverlay(
                 modifier = Modifier.fillMaxSize().padding(innerPadding)
             ) {
                 items(controller.pageCount) { pageIndex ->
-                    PageGridThumbnailCell(controller, pageIndex, pageIndex in highlightedPages, annotationState.hasStrokes(pageIndex), thumbColorFilter) {
+                    PageGridThumbnailCell(
+                        controller = controller,
+                        pageIndex = pageIndex,
+                        isCurrent = pageIndex in highlightedPages,
+                        hasNotes = annotationState.hasStrokes(pageIndex),
+                        hasGhostSheet = ghostSheetState.hasSheetContent(pageIndex),
+                        colorFilter = thumbColorFilter
+                    ) {
                         onSelectPage(pageIndex)
                     }
                 }
@@ -2997,6 +3134,7 @@ private fun PageGridThumbnailCell(
     pageIndex: Int,
     isCurrent: Boolean,
     hasNotes: Boolean,
+    hasGhostSheet: Boolean,
     colorFilter: ColorFilter?,
     onClick: () -> Unit
 ) {
@@ -3022,8 +3160,18 @@ private fun PageGridThumbnailCell(
                 val bmp = thumb
                 if (bmp != null) Image(bitmap = bmp.asImageBitmap(), contentDescription = "Sayfa ${pageIndex + 1}", contentScale = ContentScale.Fit, colorFilter = colorFilter, modifier = Modifier.fillMaxSize())
                 else CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
-                if (hasNotes) {
-                    Box(modifier = Modifier.align(Alignment.TopEnd).padding(5.dp).size(9.dp).clip(CircleShape).background(Color(0xFFFFB300)))
+                if (hasNotes || hasGhostSheet) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(5.dp)
+                    ) {
+                        if (hasGhostSheet) {
+                            Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(Color(0xFF40C4FF)))
+                        }
+                        if (hasNotes) {
+                            Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(Color(0xFFFFB300)))
+                        }
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(5.dp))

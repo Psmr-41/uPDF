@@ -282,6 +282,12 @@ sealed class AnnotationAction {
         val oldImages: List<ImageNoteItem>,
         val oldTapes: List<StudyTapeItem>
     ) : AnnotationAction()
+
+    data class BatchImport(
+        val addedStrokesByPage: Map<Int, List<InkStroke>>,
+        val addedTextsByPage: Map<Int, List<TextNoteItem>>,
+        val addedImagesByPage: Map<Int, List<ImageNoteItem>>
+    ) : AnnotationAction()
 }
 
 object AnnotationStore {
@@ -892,6 +898,30 @@ class PdfAnnotationState(
         pushUndo(AnnotationAction.ClearPage(pageIndex, oldS, oldT, oldI, oldTp))
     }
 
+    fun mergeImportedAnnotations(imported: DocumentAnnotations) {
+        val addedStrokes = imported.strokesByPage.filterValues { it.isNotEmpty() }
+        val addedTexts = imported.textNotesByPage.filterValues { it.isNotEmpty() }
+        val addedImages = imported.imageNotesByPage.filterValues { it.isNotEmpty() }
+        if (addedStrokes.isEmpty() && addedTexts.isEmpty() && addedImages.isEmpty()) return
+
+        addedStrokes.forEach { (pIdx, list) ->
+            strokesByPage[pIdx] = strokesByPage[pIdx].orEmpty() + list
+        }
+        addedTexts.forEach { (pIdx, list) ->
+            textNotesByPage[pIdx] = textNotesByPage[pIdx].orEmpty() + list
+        }
+        addedImages.forEach { (pIdx, list) ->
+            imageNotesByPage[pIdx] = imageNotesByPage[pIdx].orEmpty() + list
+        }
+        pushUndo(
+            AnnotationAction.BatchImport(
+                addedStrokesByPage = addedStrokes,
+                addedTextsByPage = addedTexts,
+                addedImagesByPage = addedImages
+            )
+        )
+    }
+
     fun undo() {
         if (undoStack.isEmpty()) return
         val action = undoStack.removeAt(undoStack.lastIndex)
@@ -992,6 +1022,23 @@ class PdfAnnotationState(
                 if (action.oldImages.isNotEmpty()) imageNotesByPage[action.pageIndex] = action.oldImages
                 if (action.oldTapes.isNotEmpty()) studyTapesByPage[action.pageIndex] = action.oldTapes
             }
+            is AnnotationAction.BatchImport -> {
+                action.addedStrokesByPage.forEach { (pIdx, added) ->
+                    val ids = added.mapTo(HashSet()) { it.id }
+                    val rem = strokesByPage[pIdx].orEmpty().filterNot { it.id in ids }
+                    if (rem.isEmpty()) strokesByPage.remove(pIdx) else strokesByPage[pIdx] = rem
+                }
+                action.addedTextsByPage.forEach { (pIdx, added) ->
+                    val ids = added.mapTo(HashSet()) { it.id }
+                    val rem = textNotesByPage[pIdx].orEmpty().filterNot { it.id in ids }
+                    if (rem.isEmpty()) textNotesByPage.remove(pIdx) else textNotesByPage[pIdx] = rem
+                }
+                action.addedImagesByPage.forEach { (pIdx, added) ->
+                    val ids = added.mapTo(HashSet()) { it.id }
+                    val rem = imageNotesByPage[pIdx].orEmpty().filterNot { it.id in ids }
+                    if (rem.isEmpty()) imageNotesByPage.remove(pIdx) else imageNotesByPage[pIdx] = rem
+                }
+            }
         }
         redoStack.add(action)
         persistDebounced()
@@ -1083,6 +1130,17 @@ class PdfAnnotationState(
                 textNotesByPage.remove(action.pageIndex)
                 imageNotesByPage.remove(action.pageIndex)
                 studyTapesByPage.remove(action.pageIndex)
+            }
+            is AnnotationAction.BatchImport -> {
+                action.addedStrokesByPage.forEach { (pIdx, added) ->
+                    strokesByPage[pIdx] = strokesByPage[pIdx].orEmpty() + added
+                }
+                action.addedTextsByPage.forEach { (pIdx, added) ->
+                    textNotesByPage[pIdx] = textNotesByPage[pIdx].orEmpty() + added
+                }
+                action.addedImagesByPage.forEach { (pIdx, added) ->
+                    imageNotesByPage[pIdx] = imageNotesByPage[pIdx].orEmpty() + added
+                }
             }
         }
         undoStack.add(action)
@@ -1845,98 +1903,222 @@ object AnnotatedPdfExporter {
         annotations: DocumentAnnotations,
         layerOrder: List<ContentLayer> = DefaultDrawingPresets.defaultLayerOrder,
         includeStudyTapes: Boolean = false,
+        ghostSheets: DocumentGhostSheets? = null,
+        ghostSheetExportMode: GhostSheetExportMode = GhostSheetExportMode.NONE,
+        includeGhostPdfReference: Boolean = false,
         onProgress: (done: Int, total: Int) -> Unit
     ): ToolResult = withContext(Dispatchers.IO) {
-        val safeTitle = sanitizeFileName("${sourceTitle}_Notlu", defaultTimestampName("uPDF_Notlu"))
+        val effectiveGhostMode = if (ghostSheets?.hasAnyContent() == true) {
+            ghostSheetExportMode
+        } else {
+            GhostSheetExportMode.NONE
+        }
+        val suffix = when (effectiveGhostMode) {
+            GhostSheetExportMode.ONLY_GHOST_SHEETS -> "${sourceTitle}_HayaletYapraklar"
+            GhostSheetExportMode.APPEND_AFTER_PAGE -> "${sourceTitle}_NotluYaprakli"
+            GhostSheetExportMode.NONE -> "${sourceTitle}_Notlu"
+        }
+        val safeTitle = sanitizeFileName(suffix, defaultTimestampName("uPDF_Notlu"))
         val fileName = "$safeTitle.pdf"
 
-        val pfd = context.contentResolver.openFileDescriptor(sourceUri, "r")
+        val pfd = runCatching { openPdfFileDescriptor(context, sourceUri) }.getOrNull()
             ?: throw IllegalStateException("Kaynak PDF açılamadı.")
 
         val outDoc = PdfDocument()
         val imgPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.FILTER_BITMAP_FLAG)
 
         try {
+            var writtenPageNum = 0
+            var appendedGhostCount = 0
+
             pfd.use { descriptor ->
                 PdfRenderer(descriptor).use { renderer ->
                     val total = renderer.pageCount
-                    for (pageIdx in 0 until total) {
-                        onProgress(pageIdx, total)
-                        renderer.openPage(pageIdx).use { srcPage ->
-                            val ptW = srcPage.width.coerceAtLeast(1)
-                            val ptH = srcPage.height.coerceAtLeast(1)
-                            val scale = (1800f / max(ptW, ptH).toFloat()).coerceIn(1f, 2.6f)
-                            val bmpW = (ptW * scale).roundToInt().coerceAtLeast(1)
-                            val bmpH = (ptH * scale).roundToInt().coerceAtLeast(1)
 
-                            val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                            try {
-                                bmp.eraseColor(AndroidColor.WHITE)
-                                srcPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    if (effectiveGhostMode == GhostSheetExportMode.ONLY_GHOST_SHEETS) {
+                        val targetPages = ghostSheets?.populatedPageIndicesSorted()
+                            .orEmpty()
+                            .filter { it in 0 until total }
+                        if (targetPages.isEmpty()) {
+                            throw IllegalStateException("Dışa aktarılacak hayalet not yaprağı bulunamadı.")
+                        }
+                        targetPages.forEachIndexed { idx, pageIdx ->
+                            onProgress(idx, targetPages.size)
+                            val sheet = ghostSheets?.sheetsByPage?.get(pageIdx) ?: return@forEachIndexed
+                            renderer.openPage(pageIdx).use { srcPage ->
+                                val ptW = srcPage.width.coerceAtLeast(1)
+                                val ptH = srcPage.height.coerceAtLeast(1)
+                                val scale = (1800f / max(ptW, ptH).toFloat()).coerceIn(1f, 2.6f)
+                                val bmpW = (ptW * scale).roundToInt().coerceAtLeast(1)
+                                val bmpH = (ptH * scale).roundToInt().coerceAtLeast(1)
 
-                                val canvas = AndroidCanvas(bmp)
-                                val w = bmpW.toFloat()
-                                val h = bmpH.toFloat()
-
-                                layerOrder.forEach { layer ->
-                                    when (layer) {
-                                        ContentLayer.IMAGE -> {
-                                            annotations.imageNotesByPage[pageIdx].orEmpty().forEach { img ->
-                                                drawAndroidImageNote(canvas, img, w, h, imgPaint)
-                                            }
-                                        }
-                                        ContentLayer.INK -> {
-                                            val pageStrokes = annotations.strokesByPage[pageIdx].orEmpty()
-                                            pageStrokes.filter { it.tool == StrokeToolType.HIGHLIGHTER }
-                                                .forEach { drawAndroidStroke(canvas, it, w, h, isDarkPaper = false) }
-                                            pageStrokes.filter { it.tool == StrokeToolType.PEN }
-                                                .forEach { drawAndroidStroke(canvas, it, w, h, isDarkPaper = false) }
-                                        }
-                                        ContentLayer.TEXT -> {
-                                            annotations.textNotesByPage[pageIdx].orEmpty().forEach { note ->
-                                                drawAndroidTextNote(context, canvas, note, w, h)
-                                            }
-                                        }
+                                var refBmp: Bitmap? = null
+                                if (includeGhostPdfReference) {
+                                    refBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888).also {
+                                        it.eraseColor(AndroidColor.WHITE)
+                                        srcPage.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                                     }
                                 }
-
-                                if (includeStudyTapes) {
-                                    annotations.studyTapesByPage[pageIdx].orEmpty().forEach { tape ->
-                                        val p = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                                            color = tape.colorArgb
-                                            alpha = (tape.opacity.coerceIn(0.35f, 1f) * 255f).roundToInt()
-                                            style = AndroidPaint.Style.FILL
-                                        }
-                                        val left = tape.xNorm * w
-                                        val top = tape.yNorm * h
-                                        val tw = tape.widthNorm * w
-                                        val th = tape.heightNorm * h
-                                        canvas.save()
-                                        if (abs(tape.rotationDeg) > 0.05f) {
-                                            canvas.rotate(tape.rotationDeg, left + tw / 2f, top + th / 2f)
-                                        }
-                                        canvas.drawRoundRect(RectF(left, top, left + tw, top + th), 6f, 6f, p)
-                                        canvas.restore()
+                                try {
+                                    val ghostBmp = renderGhostSheetBitmap(
+                                        context = context,
+                                        sheet = sheet,
+                                        layerOrder = layerOrder,
+                                        widthPx = bmpW,
+                                        heightPx = bmpH,
+                                        pdfReferenceBitmap = refBmp,
+                                        includePdfReference = includeGhostPdfReference
+                                    )
+                                    try {
+                                        writtenPageNum++
+                                        val pageInfo = PdfDocument.PageInfo.Builder(ptW, ptH, writtenPageNum).create()
+                                        val outPage = outDoc.startPage(pageInfo)
+                                        outPage.canvas.drawColor(sheet.settings.paperTheme.bgArgb)
+                                        imgPaint.alpha = 255
+                                        outPage.canvas.drawBitmap(
+                                            ghostBmp,
+                                            null,
+                                            RectF(0f, 0f, ptW.toFloat(), ptH.toFloat()),
+                                            imgPaint
+                                        )
+                                        outDoc.finishPage(outPage)
+                                        appendedGhostCount++
+                                    } finally {
+                                        ghostBmp.recycle()
                                     }
+                                } finally {
+                                    refBmp?.recycle()
                                 }
-
-                                val pageInfo = PdfDocument.PageInfo.Builder(ptW, ptH, pageIdx + 1).create()
-                                val outPage = outDoc.startPage(pageInfo)
-                                outPage.canvas.drawColor(AndroidColor.WHITE)
-                                imgPaint.alpha = 255
-                                outPage.canvas.drawBitmap(bmp, null, RectF(0f, 0f, ptW.toFloat(), ptH.toFloat()), imgPaint)
-                                outDoc.finishPage(outPage)
-                            } finally {
-                                bmp.recycle()
                             }
                         }
+                        onProgress(targetPages.size, targetPages.size)
+                    } else {
+                        for (pageIdx in 0 until total) {
+                            onProgress(pageIdx, total)
+                            val attachedGhost = if (effectiveGhostMode == GhostSheetExportMode.APPEND_AFTER_PAGE) {
+                                ghostSheets?.sheetsByPage?.get(pageIdx)?.takeIf { it.hasContent }
+                            } else null
+
+                            renderer.openPage(pageIdx).use { srcPage ->
+                                val ptW = srcPage.width.coerceAtLeast(1)
+                                val ptH = srcPage.height.coerceAtLeast(1)
+                                val scale = (1800f / max(ptW, ptH).toFloat()).coerceIn(1f, 2.6f)
+                                val bmpW = (ptW * scale).roundToInt().coerceAtLeast(1)
+                                val bmpH = (ptH * scale).roundToInt().coerceAtLeast(1)
+
+                                val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                                var cleanRefBmp: Bitmap? = null
+                                try {
+                                    bmp.eraseColor(AndroidColor.WHITE)
+                                    srcPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+                                    if (attachedGhost != null && includeGhostPdfReference) {
+                                        cleanRefBmp = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    }
+
+                                    val canvas = AndroidCanvas(bmp)
+                                    val w = bmpW.toFloat()
+                                    val h = bmpH.toFloat()
+
+                                    layerOrder.forEach { layer ->
+                                        when (layer) {
+                                            ContentLayer.IMAGE -> {
+                                                annotations.imageNotesByPage[pageIdx].orEmpty().forEach { img ->
+                                                    drawAndroidImageNote(canvas, img, w, h, imgPaint)
+                                                }
+                                            }
+                                            ContentLayer.INK -> {
+                                                val pageStrokes = annotations.strokesByPage[pageIdx].orEmpty()
+                                                pageStrokes.filter { it.tool == StrokeToolType.HIGHLIGHTER }
+                                                    .forEach { drawAndroidStroke(canvas, it, w, h, isDarkPaper = false) }
+                                                pageStrokes.filter { it.tool == StrokeToolType.PEN }
+                                                    .forEach { drawAndroidStroke(canvas, it, w, h, isDarkPaper = false) }
+                                            }
+                                            ContentLayer.TEXT -> {
+                                                annotations.textNotesByPage[pageIdx].orEmpty().forEach { note ->
+                                                    drawAndroidTextNote(context, canvas, note, w, h)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (includeStudyTapes) {
+                                        annotations.studyTapesByPage[pageIdx].orEmpty().forEach { tape ->
+                                            val p = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                                                color = tape.colorArgb
+                                                alpha = (tape.opacity.coerceIn(0.35f, 1f) * 255f).roundToInt()
+                                                style = AndroidPaint.Style.FILL
+                                            }
+                                            val left = tape.xNorm * w
+                                            val top = tape.yNorm * h
+                                            val tw = tape.widthNorm * w
+                                            val th = tape.heightNorm * h
+                                            canvas.save()
+                                            if (abs(tape.rotationDeg) > 0.05f) {
+                                                canvas.rotate(tape.rotationDeg, left + tw / 2f, top + th / 2f)
+                                            }
+                                            canvas.drawRoundRect(RectF(left, top, left + tw, top + th), 6f, 6f, p)
+                                            canvas.restore()
+                                        }
+                                    }
+
+                                    writtenPageNum++
+                                    val pageInfo = PdfDocument.PageInfo.Builder(ptW, ptH, writtenPageNum).create()
+                                    val outPage = outDoc.startPage(pageInfo)
+                                    outPage.canvas.drawColor(AndroidColor.WHITE)
+                                    imgPaint.alpha = 255
+                                    outPage.canvas.drawBitmap(bmp, null, RectF(0f, 0f, ptW.toFloat(), ptH.toFloat()), imgPaint)
+                                    outDoc.finishPage(outPage)
+
+                                    if (attachedGhost != null) {
+                                        val ghostBmp = renderGhostSheetBitmap(
+                                            context = context,
+                                            sheet = attachedGhost,
+                                            layerOrder = layerOrder,
+                                            widthPx = bmpW,
+                                            heightPx = bmpH,
+                                            pdfReferenceBitmap = cleanRefBmp,
+                                            includePdfReference = includeGhostPdfReference
+                                        )
+                                        try {
+                                            writtenPageNum++
+                                            val gInfo = PdfDocument.PageInfo.Builder(ptW, ptH, writtenPageNum).create()
+                                            val gOut = outDoc.startPage(gInfo)
+                                            gOut.canvas.drawColor(attachedGhost.settings.paperTheme.bgArgb)
+                                            imgPaint.alpha = 255
+                                            gOut.canvas.drawBitmap(
+                                                ghostBmp,
+                                                null,
+                                                RectF(0f, 0f, ptW.toFloat(), ptH.toFloat()),
+                                                imgPaint
+                                            )
+                                            outDoc.finishPage(gOut)
+                                            appendedGhostCount++
+                                        } finally {
+                                            ghostBmp.recycle()
+                                        }
+                                    }
+                                } finally {
+                                    cleanRefBmp?.recycle()
+                                    bmp.recycle()
+                                }
+                            }
+                        }
+                        onProgress(total, total)
                     }
-                    onProgress(total, total)
                 }
             }
 
             val (outUri, pathLabel) = writeToDownloads(context, fileName, "application/pdf") { out ->
                 outDoc.writeTo(out)
+            }
+            val summaryText = when (effectiveGhostMode) {
+                GhostSheetExportMode.ONLY_GHOST_SHEETS ->
+                    "$appendedGhostCount hayalet not yaprağı ayrı PDF olarak dışa aktarıldı."
+                GhostSheetExportMode.APPEND_AFTER_PAGE ->
+                    "Tüm notlar ve $appendedGhostCount hayalet not yaprağı ilgili sayfaların arkasına eklenerek PDF oluşturuldu."
+                GhostSheetExportMode.NONE ->
+                    "Tüm notlar ve çizimler seçtiğin katman sırasıyla PDF'e gömüldü."
             }
             ToolResult(
                 uri = outUri,
@@ -1944,7 +2126,7 @@ object AnnotatedPdfExporter {
                 displayLocation = pathLabel,
                 mimeType = "application/pdf",
                 isPdf = true,
-                summary = "Tüm notlar ve çizimler seçtiğin katman sırasıyla PDF'e gömüldü."
+                summary = summaryText
             )
         } finally {
             outDoc.close()

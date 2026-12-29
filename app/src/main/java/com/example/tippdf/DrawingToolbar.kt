@@ -94,6 +94,8 @@ fun DrawingToolbar(
     canNextPage: Boolean = currentPageIndex < pageCount - 1,
     onOpenPageGrid: (() -> Unit)? = null,
     onAddSlideCard: (() -> Unit)? = null,
+    onOpenGhostSheet: (() -> Unit)? = null,
+    hasGhostSheetOnCurrentPage: Boolean = false,
     onCollapse: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -186,6 +188,38 @@ fun DrawingToolbar(
                                 activeColor = Color(0xFF1565C0),
                                 onClick = onAddSlideCard
                             )
+                        }
+
+                        if (onOpenGhostSheet != null) {
+                            Surface(
+                                color = if (hasGhostSheetOnCurrentPage) Color(0x3340C4FF) else Color.White.copy(alpha = 0.08f),
+                                border = if (hasGhostSheetOnCurrentPage) BorderStroke(1.dp, Color(0x8840C4FF)) else null,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(onClick = onOpenGhostSheet)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        text = "👻 Yaprak",
+                                        color = if (hasGhostSheetOnCurrentPage) Color(0xFFE3F2FD) else Color(0xFFDADAE4),
+                                        fontSize = 12.sp,
+                                        fontWeight = if (hasGhostSheetOnCurrentPage) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                    if (hasGhostSheetOnCurrentPage) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(0xFF40C4FF))
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         ToolChipButton(
@@ -754,6 +788,7 @@ fun ExportAnnotatedPdfDialog(
     sourceTitle: String,
     annotations: DocumentAnnotations,
     layerOrder: List<ContentLayer>,
+    ghostSheets: DocumentGhostSheets? = null,
     onDismiss: () -> Unit,
     onOpenExportedPdf: (Uri, String) -> Unit
 ) {
@@ -763,7 +798,19 @@ fun ExportAnnotatedPdfDialog(
     val hasTapes = remember(annotations) {
         annotations.studyTapesByPage.values.any { it.isNotEmpty() }
     }
+    val hasGhostSheets = remember(ghostSheets) {
+        ghostSheets?.hasAnyContent() == true
+    }
+    val ghostSheetCount = remember(ghostSheets) {
+        ghostSheets?.populatedPageIndicesSorted()?.size ?: 0
+    }
     var includeTapes by remember { mutableStateOf(false) }
+    var ghostExportMode by remember(hasGhostSheets) {
+        mutableStateOf(
+            if (hasGhostSheets) GhostSheetExportMode.APPEND_AFTER_PAGE else GhostSheetExportMode.NONE
+        )
+    }
+    var includeGhostPdfReference by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
     var progressRatio by remember { mutableFloatStateOf(0f) }
     var errorText by remember { mutableStateOf<String?>(null) }
@@ -802,7 +849,7 @@ fun ExportAnnotatedPdfDialog(
                         color = Color(0xFFB4B4BE),
                         fontSize = 13.sp
                     )
-                    if (hasTapes) {
+                    if (hasTapes && ghostExportMode != GhostSheetExportMode.ONLY_GHOST_SHEETS) {
                         Spacer(modifier = Modifier.height(12.dp))
                         Row(
                             modifier = Modifier
@@ -820,6 +867,62 @@ fun ExportAnnotatedPdfDialog(
                                 enabled = !isExporting,
                                 onCheckedChange = { includeTapes = it }
                             )
+                        }
+                    }
+
+                    if (hasGhostSheets) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Hayalet Not Yaprakları ($ghostSheetCount sayfa)",
+                            color = Color(0xFF80D8FF),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            GhostSheetExportMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = ghostExportMode == mode,
+                                    enabled = !isExporting,
+                                    onClick = { ghostExportMode = mode },
+                                    label = { Text(mode.label, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                        Text(
+                            text = ghostExportMode.description,
+                            color = Color(0xFF9E9EA8),
+                            fontSize = 11.sp
+                        )
+                        if (ghostExportMode != GhostSheetExportMode.NONE) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !isExporting) {
+                                        includeGhostPdfReference = !includeGhostPdfReference
+                                    },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = includeGhostPdfReference,
+                                    enabled = !isExporting,
+                                    onCheckedChange = { includeGhostPdfReference = it }
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "PDF referansını arka planda göster",
+                                    color = Color(0xFFDADAE4),
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
                     }
 
@@ -885,7 +988,10 @@ fun ExportAnnotatedPdfDialog(
                                     sourceTitle = sourceTitle,
                                     annotations = annotations,
                                     layerOrder = layerOrder,
-                                    includeStudyTapes = includeTapes
+                                    includeStudyTapes = includeTapes,
+                                    ghostSheets = ghostSheets,
+                                    ghostSheetExportMode = ghostExportMode,
+                                    includeGhostPdfReference = includeGhostPdfReference
                                 ) { done, total ->
                                     progressRatio = if (total > 0) done.toFloat() / total else 0f
                                 }

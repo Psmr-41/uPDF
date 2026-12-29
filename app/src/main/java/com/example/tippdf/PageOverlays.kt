@@ -311,6 +311,20 @@ object OverlayImageStore {
             }
         }.getOrNull()
     }
+
+    fun duplicateImageFile(context: Context, sourcePath: String): String {
+        val src = File(sourcePath)
+        if (!src.exists() || !src.isFile) return sourcePath
+        return runCatching {
+            val ext = src.extension.takeIf { it.isNotBlank() } ?: "png"
+            val dst = File(
+                imagesDir(context),
+                "img_${System.currentTimeMillis()}_${nextUniqueId().toUInt().toString(16)}.$ext"
+            )
+            src.copyTo(dst, overwrite = true)
+            dst.absolutePath
+        }.getOrDefault(sourcePath)
+    }
 }
 
 internal fun loadCroppedOverlayBitmap(item: ImageNoteItem): Bitmap? {

@@ -892,6 +892,8 @@ fun InfiniteNotebookScreen(
     onUpdateDrawingConfig: (DrawingConfig) -> Unit,
     onOpenExportedPdf: (Uri, String) -> Unit,
     onClose: () -> Unit,
+    recentPdfs: List<RecentPdf> = emptyList(),
+    onOpenPdfAtPage: (Uri, String, Int) -> Unit = { uri, title, _ -> onOpenExportedPdf(uri, title) },
     immersiveMode: Boolean = true,
     keepScreenOn: Boolean = true
 ) {
@@ -1037,6 +1039,8 @@ fun InfiniteNotebookScreen(
     var showLayerDialog by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var showTargetPdfPicker by remember { mutableStateOf(false) }
+    var pendingMatchTargetPdf by remember { mutableStateOf<Pair<Uri, String>?>(null) }
     var showPageGrid by remember(meta.id) { mutableStateOf(false) }
     var editingSlideCardId by remember(meta.id) { mutableStateOf<Long?>(null) }
     var pendingRefCardId by remember(meta.id) { mutableStateOf<Long?>(null) }
@@ -1074,6 +1078,8 @@ fun InfiniteNotebookScreen(
                 !showLayerDialog &&
                 !showClearDialog &&
                 !showExportDialog &&
+                !showTargetPdfPicker &&
+                pendingMatchTargetPdf == null &&
                 !showPageGrid,
         keepScreenOn = keepScreenOn
     )
@@ -1153,6 +1159,17 @@ fun InfiniteNotebookScreen(
         }
     }
 
+    val targetPdfPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) {}
+            val title = resolveDisplayName(context, uri)
+            showTargetPdfPicker = false
+            pendingMatchTargetPdf = uri to title
+        }
+    }
+
     LaunchedEffect(activeTool) {
         selectedItemId = null
         OverlayGestureState.clearSelectionBounds()
@@ -1192,7 +1209,9 @@ fun InfiniteNotebookScreen(
                 editingSlideCardId != null ||
                 showLayerDialog ||
                 showClearDialog ||
-                showExportDialog
+                showExportDialog ||
+                showTargetPdfPicker ||
+                pendingMatchTargetPdf != null
         if (hasBlockingDialog) {
             false
         } else if (showPageGrid) {
@@ -2106,6 +2125,10 @@ fun InfiniteNotebookScreen(
                     showPageGrid = false
                     jumpToNormY((targetCard.headerTopNorm - 0.04f).coerceAtLeast(0f))
                 },
+                onRequestMatchWithPdf = {
+                    showPageGrid = false
+                    showTargetPdfPicker = true
+                },
                 onClose = { showPageGrid = false }
             )
         }
@@ -2302,6 +2325,44 @@ fun InfiniteNotebookScreen(
                 onDismiss = { showExportDialog = false },
                 onOpenPdf = { uri, title ->
                     showExportDialog = false
+                    onOpenExportedPdf(uri, title)
+                },
+                onRequestMatchWithPdf = {
+                    showExportDialog = false
+                    showTargetPdfPicker = true
+                }
+            )
+        }
+
+        if (showTargetPdfPicker) {
+            TargetPdfPickerDialog(
+                recentPdfs = recentPdfs,
+                onPickFromDevice = {
+                    targetPdfPickerLauncher.launch(arrayOf("application/pdf"))
+                },
+                onSelectRecent = { pdf ->
+                    showTargetPdfPicker = false
+                    pendingMatchTargetPdf = Uri.parse(pdf.uriString) to pdf.title
+                },
+                onDismiss = { showTargetPdfPicker = false }
+            )
+        }
+
+        val matchTarget = pendingMatchTargetPdf
+        if (matchTarget != null) {
+            GhostSlidePdfMatchDialog(
+                notebookMeta = meta,
+                notebookContent = contentSnapshot,
+                targetPdfUri = matchTarget.first,
+                targetPdfTitle = matchTarget.second,
+                layerOrder = drawingConfig.layerOrder,
+                onDismiss = { pendingMatchTargetPdf = null },
+                onOpenPdfAtPage = { uri, title, pageIdx ->
+                    pendingMatchTargetPdf = null
+                    onOpenPdfAtPage(uri, title, pageIdx)
+                },
+                onOpenExportedPdf = { uri, title ->
+                    pendingMatchTargetPdf = null
                     onOpenExportedPdf(uri, title)
                 }
             )
@@ -2971,7 +3032,8 @@ private fun ExportInfiniteNotebookDialog(
     content: InfiniteNotebookContent,
     layerOrder: List<ContentLayer>,
     onDismiss: () -> Unit,
-    onOpenPdf: (Uri, String) -> Unit
+    onOpenPdf: (Uri, String) -> Unit,
+    onRequestMatchWithPdf: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -3066,6 +3128,23 @@ private fun ExportInfiniteNotebookDialog(
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("Referans görselleri dahil et", color = Color(0xFFDADAE4), fontSize = 13.sp)
+                            }
+                        }
+                        if (onRequestMatchWithPdf != null) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedButton(
+                                enabled = !isExporting,
+                                onClick = onRequestMatchWithPdf,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, Color(0xFF40C4FF).copy(alpha = 0.55f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "🔗 Gerçek PDF ile Eşleştir ve Aktar",
+                                    color = Color(0xFF80D8FF),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
                     } else {
@@ -3175,6 +3254,7 @@ private fun NotebookPageGridOverlay(
     activePageIndex: Int,
     onSelectSlice: (NotebookPageSlice) -> Unit,
     onSelectSlideCard: (GhostSlideCard) -> Unit,
+    onRequestMatchWithPdf: (() -> Unit)? = null,
     onClose: () -> Unit
 ) {
     val safeSlices = remember(slices) {
@@ -3308,6 +3388,16 @@ private fun NotebookPageGridOverlay(
                             onClick = { activeTab = NotebookGridTab.A4_PAGES },
                             label = { Text("A4 Sayfalar (${safeSlices.size})", fontSize = 12.sp) }
                         )
+                        if (onRequestMatchWithPdf != null) {
+                            Spacer(modifier = Modifier.weight(1f))
+                            FilledTonalButton(
+                                onClick = onRequestMatchWithPdf,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("PDF ile Eşleştir", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
                 }
 
