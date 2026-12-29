@@ -36,6 +36,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -106,6 +107,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -440,6 +442,7 @@ private class ViewportPageLocator {
     var toolbarHeightPx: Float = 0f
     val pageCoords = HashMap<Int, LayoutCoordinates>()
     val pageAspects = HashMap<Int, Float>()
+    val pageMargins = HashMap<Int, PageMarginConfig>()
 
     fun resolveCenterAnchor(
         scale: Float,
@@ -495,8 +498,10 @@ private class ViewportPageLocator {
         staleKeys.forEach { pageCoords.remove(it) }
 
         val chosen = bestRect ?: return SpawnAnchor(fallbackPage, 0.5f, 0.5f, fallbackAspect, safeScale)
-        val xNorm = ((targetLocal.x - chosen.left) / chosen.width).coerceIn(0.05f, 0.95f)
-        val yNorm = ((targetLocal.y - chosen.top) / chosen.height).coerceIn(0.05f, 0.95f)
+        val uExp = ((targetLocal.x - chosen.left) / chosen.width).coerceIn(0.05f, 0.95f)
+        val vExp = ((targetLocal.y - chosen.top) / chosen.height).coerceIn(0.05f, 0.95f)
+        val margin = pageMargins[bestPage] ?: PageMarginConfig.NONE
+        val (xNorm, yNorm) = PageMarginTransform.expandedNormToPdfNorm(uExp, vExp, margin)
         val aspect = pageAspects[bestPage] ?: fallbackAspect
         return SpawnAnchor(bestPage, xNorm, yNorm, aspect, safeScale)
     }
@@ -1787,6 +1792,7 @@ private fun PdfReaderScreen(
     val annotationState = rememberPdfAnnotationState(uriString)
     val ghostSheetState = rememberPdfGhostSheetState(uriString)
     val bookmarkState = rememberPageBookmarkState(uriString)
+    val marginState = rememberPageMarginState(uriString)
     val stylusTracker = remember { StylusTracker() }
     val pageLocator = remember { ViewportPageLocator() }
 
@@ -1830,6 +1836,7 @@ private fun PdfReaderScreen(
     var offsetY by remember { mutableFloatStateOf(0f) }
     var showGoToPageDialog by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showMarginSheet by remember { mutableStateOf(false) }
     var showPageGrid by remember { mutableStateOf(false) }
     var showClearPageDialog by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
@@ -1897,10 +1904,15 @@ private fun PdfReaderScreen(
                 )
                 val wNorm = pw / pageAspect
                 val hNorm = ph
+                val anchorMargin = marginState.effectiveMargin(anchor.pageIndex)
+                val minX = anchorMargin.xPdfMin + 0.01f
+                val maxX = (anchorMargin.xPdfMax - wNorm).coerceAtLeast(minX)
+                val minY = anchorMargin.yPdfMin + 0.01f
+                val maxY = (anchorMargin.yPdfMax - hNorm).coerceAtLeast(minY)
                 val item = ImageNoteItem(
                     id = nextUniqueId(),
-                    xNorm = (anchor.xNorm - wNorm * 0.5f).coerceIn(0.01f, (1f - wNorm).coerceAtLeast(0.01f)),
-                    yNorm = (anchor.yNorm - hNorm * 0.5f).coerceIn(0.01f, (1f - hNorm).coerceAtLeast(0.01f)),
+                    xNorm = (anchor.xNorm - wNorm * 0.5f).coerceIn(minX, maxX),
+                    yNorm = (anchor.yNorm - hNorm * 0.5f).coerceIn(minY, maxY),
                     widthNorm = wNorm,
                     heightNorm = hNorm,
                     filePath = filePath
@@ -1946,6 +1958,7 @@ private fun PdfReaderScreen(
         showPageGrid,
         activeGhostSheetPage,
         showSettingsSheet,
+        showMarginSheet,
         showOverflowMenu,
         editingBookmarkPage
     ) {
@@ -1958,6 +1971,7 @@ private fun PdfReaderScreen(
                 !showControls &&
                 !showGoToPageDialog &&
                 !showSettingsSheet &&
+                !showMarginSheet &&
                 !showPageGrid &&
                 !showClearPageDialog &&
                 !showExportDialog &&
@@ -2047,10 +2061,11 @@ private fun PdfReaderScreen(
                 editingSizeSlot != null
         if (hasBlockingDialog) {
             false
-        } else if (showPageGrid || showSettingsSheet || showOverflowMenu) {
+        } else if (showPageGrid || showSettingsSheet || showMarginSheet || showOverflowMenu) {
             if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ESCAPE && event.repeatCount == 0) {
                 when {
                     showOverflowMenu -> showOverflowMenu = false
+                    showMarginSheet -> showMarginSheet = false
                     showSettingsSheet -> showSettingsSheet = false
                     showPageGrid -> showPageGrid = false
                 }
@@ -2213,7 +2228,7 @@ private fun PdfReaderScreen(
     }
 
     val currentViewMode by rememberUpdatedState(viewMode)
-    val overlayCallbacks = remember(annotationState) {
+    val overlayCallbacks = remember(annotationState, marginState) {
         OverlayCallbacks(
             onSelectItem = { selectedOverlayId = it },
             onToggleTapeReveal = { id ->
@@ -2227,63 +2242,97 @@ private fun PdfReaderScreen(
                 cropEditRequest = pIdx to img
             },
             onDuplicateImage = { pIdx, img ->
-                val (loX, hiX) = computeLooseImageAxisBounds(img.widthNorm, 1f, minVisibleDpPx = 0.06f)
-                val (loY, hiY) = computeLooseImageAxisBounds(img.heightNorm, 1f, minVisibleDpPx = 0.06f)
+                val m = marginState.effectiveMargin(pIdx)
+                val (loExpX, hiExpX) = computeLooseImageAxisBounds(img.widthNorm, m.scaleX, minVisibleDpPx = 0.06f)
+                val (loExpY, hiExpY) = computeLooseImageAxisBounds(img.heightNorm, m.scaleY, minVisibleDpPx = 0.06f)
                 val copy = img.copy(
                     id = nextUniqueId(),
-                    xNorm = (img.xNorm + 0.04f).coerceIn(loX, hiX),
-                    yNorm = (img.yNorm + 0.04f).coerceIn(loY, hiY)
+                    xNorm = (img.xNorm + 0.04f).coerceIn(loExpX - m.left, hiExpX - m.left),
+                    yNorm = (img.yNorm + 0.04f).coerceIn(loExpY - m.top, hiExpY - m.top)
                 )
                 annotationState.addImageNote(pIdx, copy)
                 selectedOverlayId = copy.id
             },
             onDuplicateText = { pIdx, note ->
+                val m = marginState.effectiveMargin(pIdx)
+                val minX = m.xPdfMin
+                val maxX = (m.xPdfMax - note.widthNorm).coerceAtLeast(minX)
+                val minY = m.yPdfMin
+                val maxY = (m.yPdfMax - 0.10f).coerceAtLeast(minY)
                 val copy = note.copy(
                     id = nextUniqueId(),
-                    xNorm = (note.xNorm + 0.04f).coerceIn(0f, (1f - note.widthNorm).coerceAtLeast(0f)),
-                    yNorm = (note.yNorm + 0.04f).coerceIn(0f, 0.90f)
+                    xNorm = (note.xNorm + 0.04f).coerceIn(minX, maxX),
+                    yNorm = (note.yNorm + 0.04f).coerceIn(minY, maxY)
                 )
                 annotationState.addTextNote(pIdx, copy)
                 selectedOverlayId = copy.id
             },
             onDuplicateTape = { pIdx, tape ->
+                val m = marginState.effectiveMargin(pIdx)
+                val minX = m.xPdfMin
+                val maxX = (m.xPdfMax - tape.widthNorm).coerceAtLeast(minX)
+                val minY = m.yPdfMin
+                val maxY = (m.yPdfMax - tape.heightNorm).coerceAtLeast(minY)
                 val copy = tape.copy(
                     id = nextUniqueId(),
-                    xNorm = (tape.xNorm + 0.03f).coerceIn(0f, (1f - tape.widthNorm).coerceAtLeast(0f)),
-                    yNorm = (tape.yNorm + 0.05f).coerceIn(0f, (1f - tape.heightNorm).coerceAtLeast(0f))
+                    xNorm = (tape.xNorm + 0.03f).coerceIn(minX, maxX),
+                    yNorm = (tape.yNorm + 0.05f).coerceIn(minY, maxY)
                 )
                 annotationState.addStudyTape(pIdx, copy)
                 selectedOverlayId = copy.id
             },
             onMoveImageToPage = { fromPage, toPage, moved ->
-                annotationState.moveImageNoteToPage(fromPage, toPage, moved)
+                val destM = marginState.effectiveMargin(toPage)
+                val (loExpX, hiExpX) = computeLooseImageAxisBounds(moved.widthNorm, destM.scaleX, minVisibleDpPx = 0.06f)
+                val (loExpY, hiExpY) = computeLooseImageAxisBounds(moved.heightNorm, destM.scaleY, minVisibleDpPx = 0.06f)
+                val safeMoved = moved.copy(
+                    xNorm = moved.xNorm.coerceIn(loExpX - destM.left, hiExpX - destM.left),
+                    yNorm = moved.yNorm.coerceIn(loExpY - destM.top, hiExpY - destM.top)
+                )
+                annotationState.moveImageNoteToPage(fromPage, toPage, safeMoved)
                 if (currentViewMode == ViewMode.SINGLE_PAGE ||
                     (currentViewMode == ViewMode.MULTI_PAGE_FIT && toPage !in currentActiveGroupPages)
                 ) {
                     resetZoom()
                     jumpRequests.tryEmit(toPage)
                 }
-                selectedOverlayId = moved.id
+                selectedOverlayId = safeMoved.id
             },
             onMoveTextToPage = { fromPage, toPage, moved ->
-                annotationState.moveTextNoteToPage(fromPage, toPage, moved)
+                val destM = marginState.effectiveMargin(toPage)
+                val safeW = moved.widthNorm.coerceIn(0.14f, (0.94f * destM.scaleX).coerceAtLeast(0.14f))
+                val safeMoved = moved.copy(
+                    widthNorm = safeW,
+                    xNorm = moved.xNorm.coerceIn(destM.xPdfMin, (destM.xPdfMax - safeW).coerceAtLeast(destM.xPdfMin)),
+                    yNorm = moved.yNorm.coerceIn(destM.yPdfMin, (destM.yPdfMax - 0.06f).coerceAtLeast(destM.yPdfMin))
+                )
+                annotationState.moveTextNoteToPage(fromPage, toPage, safeMoved)
                 if (currentViewMode == ViewMode.SINGLE_PAGE ||
                     (currentViewMode == ViewMode.MULTI_PAGE_FIT && toPage !in currentActiveGroupPages)
                 ) {
                     resetZoom()
                     jumpRequests.tryEmit(toPage)
                 }
-                selectedOverlayId = moved.id
+                selectedOverlayId = safeMoved.id
             },
             onMoveTapeToPage = { fromPage, toPage, moved ->
-                annotationState.moveStudyTapeToPage(fromPage, toPage, moved)
+                val destM = marginState.effectiveMargin(toPage)
+                val safeW = moved.widthNorm.coerceIn(0.05f, (0.98f * destM.scaleX).coerceAtLeast(0.05f))
+                val safeH = moved.heightNorm.coerceIn(0.022f, (0.98f * destM.scaleY).coerceAtLeast(0.022f))
+                val safeMoved = moved.copy(
+                    widthNorm = safeW,
+                    heightNorm = safeH,
+                    xNorm = moved.xNorm.coerceIn(destM.xPdfMin, (destM.xPdfMax - safeW).coerceAtLeast(destM.xPdfMin)),
+                    yNorm = moved.yNorm.coerceIn(destM.yPdfMin, (destM.yPdfMax - safeH).coerceAtLeast(destM.yPdfMin))
+                )
+                annotationState.moveStudyTapeToPage(fromPage, toPage, safeMoved)
                 if (currentViewMode == ViewMode.SINGLE_PAGE ||
                     (currentViewMode == ViewMode.MULTI_PAGE_FIT && toPage !in currentActiveGroupPages)
                 ) {
                     resetZoom()
                     jumpRequests.tryEmit(toPage)
                 }
-                selectedOverlayId = moved.id
+                selectedOverlayId = safeMoved.id
             }
         )
     }
@@ -2345,6 +2394,7 @@ private fun PdfReaderScreen(
                         ContinuousPdfViewer(
                             controller = controller,
                             annotationState = annotationState,
+                            marginState = marginState,
                             stylusTracker = stylusTracker,
                             pageLocator = pageLocator,
                             activeTool = activeTool,
@@ -2387,6 +2437,7 @@ private fun PdfReaderScreen(
                             SinglePagePdfViewer(
                                 controller = controller,
                                 annotationState = annotationState,
+                                marginState = marginState,
                                 stylusTracker = stylusTracker,
                                 pageLocator = pageLocator,
                                 activeTool = activeTool,
@@ -2429,6 +2480,7 @@ private fun PdfReaderScreen(
                             MultiPageFitViewer(
                                 controller = controller,
                                 annotationState = annotationState,
+                                marginState = marginState,
                                 stylusTracker = stylusTracker,
                                 pageLocator = pageLocator,
                                 activeTool = activeTool,
@@ -2703,6 +2755,28 @@ private fun PdfReaderScreen(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
+                                                Text("⬚ Kenar Boşluğu (S.${currentPageIndex + 1})", color = Color.White)
+                                                if (marginState.effectiveMargin(currentPageIndex).hasExpansion) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(7.dp)
+                                                            .clip(CircleShape)
+                                                            .background(Color(0xFF40C4FF))
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showMarginSheet = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
                                                 Text("👻 Hayalet Yaprak (S.${currentPageIndex + 1})", color = Color.White)
                                                 if (ghostSheetState.hasSheetContent(currentPageIndex)) {
                                                     Box(
@@ -2860,7 +2934,7 @@ private fun PdfReaderScreen(
                     canUndo = annotationState.canUndo,
                     canRedo = annotationState.canRedo,
                     hasStrokesOnCurrentPage = activeGroupPages.any { annotationState.hasStrokes(it) },
-                    hasAnyAnnotations = annotationState.hasAnyAnnotations() || ghostSheetState.hasAnySheetContent(),
+                    hasAnyAnnotations = annotationState.hasAnyAnnotations() || ghostSheetState.hasAnySheetContent() || marginState.hasAnyExpansion(),
                     hasAnyTapes = hasAnyTapes,
                     allTapesRevealed = allTapesRevealed,
                     currentPageIndex = currentPageIndex,
@@ -2902,9 +2976,14 @@ private fun PdfReaderScreen(
                     },
                     onAddTextCenter = {
                         val anchor = pageLocator.resolveCenterAnchor(scale, offsetX, offsetY, currentPageIndex, controller.defaultAspectRatio)
+                        val m = marginState.effectiveMargin(anchor.pageIndex)
                         val defaultW = (0.42f / anchor.scaleAtCapture).coerceIn(0.14f, 0.44f)
-                        val spawnX = (anchor.xNorm - defaultW * 0.5f).coerceIn(0.02f, (1f - defaultW).coerceAtLeast(0.02f))
-                        val spawnY = (anchor.yNorm - (0.04f / anchor.scaleAtCapture)).coerceIn(0.02f, 0.92f)
+                        val minX = m.xPdfMin + 0.02f
+                        val maxX = (m.xPdfMax - defaultW).coerceAtLeast(minX)
+                        val minY = m.yPdfMin + 0.02f
+                        val maxY = (m.yPdfMax - 0.08f).coerceAtLeast(minY)
+                        val spawnX = (anchor.xNorm - defaultW * 0.5f).coerceIn(minX, maxX)
+                        val spawnY = (anchor.yNorm - (0.04f / anchor.scaleAtCapture)).coerceIn(minY, maxY)
                         textEditorRequest = TextEditorRequest(
                             pageIndex = anchor.pageIndex,
                             existing = null,
@@ -2921,12 +3000,17 @@ private fun PdfReaderScreen(
                     },
                     onAddTapeCenter = {
                         val anchor = pageLocator.resolveCenterAnchor(scale, offsetX, offsetY, currentPageIndex, controller.defaultAspectRatio)
+                        val m = marginState.effectiveMargin(anchor.pageIndex)
                         val wNorm = (0.34f / anchor.scaleAtCapture).coerceIn(0.08f, 0.38f)
                         val hNorm = (0.062f / anchor.scaleAtCapture).coerceIn(0.024f, 0.075f)
+                        val minX = m.xPdfMin + 0.01f
+                        val maxX = (m.xPdfMax - wNorm).coerceAtLeast(minX)
+                        val minY = m.yPdfMin + 0.01f
+                        val maxY = (m.yPdfMax - hNorm).coerceAtLeast(minY)
                         val tape = StudyTapeItem(
                             id = nextUniqueId(),
-                            xNorm = (anchor.xNorm - wNorm * 0.5f).coerceIn(0.01f, (1f - wNorm).coerceAtLeast(0.01f)),
-                            yNorm = (anchor.yNorm - hNorm * 0.5f).coerceIn(0.01f, (1f - hNorm).coerceAtLeast(0.01f)),
+                            xNorm = (anchor.xNorm - wNorm * 0.5f).coerceIn(minX, maxX),
+                            yNorm = (anchor.yNorm - hNorm * 0.5f).coerceIn(minY, maxY),
                             widthNorm = wNorm,
                             heightNorm = hNorm,
                             colorArgb = activeTapeColorArgb,
@@ -2963,6 +3047,8 @@ private fun PdfReaderScreen(
                     canNextPage = if (viewMode == ViewMode.MULTI_PAGE_FIT) activeGroupIndex < multiPageGroups.lastIndex else currentPageIndex < controller.pageCount - 1,
                     onOpenGhostSheet = { activeGhostSheetPage = currentPageIndex },
                     hasGhostSheetOnCurrentPage = ghostSheetState.hasSheetContent(currentPageIndex),
+                    onOpenPageMargins = { showMarginSheet = true },
+                    hasMarginOnCurrentPage = marginState.effectiveMargin(currentPageIndex).hasExpansion,
                     onCollapse = { isToolbarCollapsed = true }
                 )
             }
@@ -3134,6 +3220,7 @@ private fun PdfReaderScreen(
             ImageCropAndAdjustDialog(
                 item = imgItem,
                 pageAspectRatio = pAspect,
+                pageMargin = marginState.effectiveMargin(pIdx),
                 onDismiss = { cropEditRequest = null },
                 onSave = { updated ->
                     annotationState.updateImageNote(pIdx, updated)
@@ -3180,6 +3267,8 @@ private fun PdfReaderScreen(
                 annotations = annotationState.snapshot(),
                 layerOrder = drawingConfig.layerOrder,
                 ghostSheets = ghostSheetState.snapshot(),
+                pageMargins = marginState.snapshot(),
+                pageCount = controller?.pageCount ?: 0,
                 onDismiss = { showExportDialog = false },
                 onOpenExportedPdf = { uri, newTitle -> showExportDialog = false; onOpenExportedPdf(uri, newTitle) }
             )
@@ -3241,12 +3330,37 @@ private fun PdfReaderScreen(
             ViewerSettingsSheet(
                 viewMode = viewMode,
                 settings = viewerSettings,
+                hasActivePageMargin = controller != null && controller.pageCount > 0 &&
+                        marginState.effectiveMargin(currentPageIndex).hasExpansion,
+                onOpenPageMargins = if (controller != null && controller.pageCount > 0) {
+                    {
+                        showSettingsSheet = false
+                        showMarginSheet = true
+                    }
+                } else null,
                 onSelectViewMode = { mode ->
                     resetZoom()
                     onSelectViewMode(mode)
                 },
                 onUpdate = onUpdateSettings,
                 onDismiss = { showSettingsSheet = false }
+            )
+        }
+
+        if (showMarginSheet && controller != null && controller.pageCount > 0) {
+            PageMarginSettingsSheet(
+                currentPageIndex = currentPageIndex,
+                pageCount = controller.pageCount,
+                pdfAspectRatio = pageLocator.pageAspects[currentPageIndex] ?: controller.defaultAspectRatio,
+                darkMode = darkMode,
+                marginState = marginState,
+                annotationsSnapshot = annotationState.snapshot(),
+                onApplied = {
+                    selectedOverlayId = null
+                    OverlayGestureState.clearSelectionBounds()
+                    resetZoom()
+                },
+                onDismiss = { showMarginSheet = false }
             )
         }
 
@@ -3693,6 +3807,8 @@ private fun PageGridThumbnailCell(
 private fun ViewerSettingsSheet(
     viewMode: ViewMode,
     settings: ViewerSettings,
+    hasActivePageMargin: Boolean = false,
+    onOpenPageMargins: (() -> Unit)? = null,
     onSelectViewMode: (ViewMode) -> Unit,
     onUpdate: (ViewerSettings) -> Unit,
     onDismiss: () -> Unit
@@ -3708,6 +3824,56 @@ private fun ViewerSettingsSheet(
                 TextButton(onClick = onDismiss) { Text("Kapat") }
             }
             Spacer(modifier = Modifier.height(18.dp))
+
+            if (onOpenPageMargins != null) {
+                Surface(
+                    color = if (hasActivePageMargin) Color(0x2640C4FF) else Color.White.copy(alpha = 0.05f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (hasActivePageMargin) Color(0x8840C4FF) else Color.White.copy(alpha = 0.12f)
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenPageMargins)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "⬚ Kenar Boşluğu Genişletme",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Kalabalık slaytlara sağ/alt/çerçeve not alanı ekle",
+                                fontSize = 12.sp,
+                                color = Color(0xFF9E9EA8)
+                            )
+                        }
+                        Surface(
+                            color = if (hasActivePageMargin) Color(0xFF0288D1) else Color.White.copy(alpha = 0.10f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = if (hasActivePageMargin) "Aktif →" else "Ayarla →",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+                SettingsDivider()
+            }
 
             val isCompactWidth = LocalConfiguration.current.screenWidthDp < COMPACT_SCREEN_WIDTH_DP
 
@@ -3949,6 +4115,7 @@ private fun PageScrubberBar(
 private fun ContinuousPdfViewer(
     controller: PdfController,
     annotationState: PdfAnnotationState,
+    marginState: PageMarginState,
     stylusTracker: StylusTracker,
     pageLocator: ViewportPageLocator,
     activeTool: DrawingTool,
@@ -4311,6 +4478,7 @@ private fun ContinuousPdfViewer(
                     PdfPageItem(
                         controller = controller,
                         annotationState = annotationState,
+                        marginState = marginState,
                         pageLocator = pageLocator,
                         pageIndex = pageIndex,
                         crossPageAxis = CrossPageAxis.VERTICAL,
@@ -4344,6 +4512,7 @@ private fun ContinuousPdfViewer(
 private fun SinglePagePdfViewer(
     controller: PdfController,
     annotationState: PdfAnnotationState,
+    marginState: PageMarginState,
     stylusTracker: StylusTracker,
     pageLocator: ViewportPageLocator,
     activeTool: DrawingTool,
@@ -4777,7 +4946,7 @@ private fun SinglePagePdfViewer(
                         .onGloballyPositioned { pageLocator.contentCoords = it }
                 ) { pageIndex ->
                     PdfPageItem(
-                        controller, annotationState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
+                        controller, annotationState, marginState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
                         penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
                         selectedOverlayId, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
                         FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true, zoomScale = scale
@@ -4797,7 +4966,7 @@ private fun SinglePagePdfViewer(
                         .onGloballyPositioned { pageLocator.contentCoords = it }
                 ) { pageIndex ->
                     PdfPageItem(
-                        controller, annotationState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
+                        controller, annotationState, marginState, pageLocator, pageIndex, pageAxis, activeTool, drawingConfig, stylusOnly,
                         penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
                         selectedOverlayId, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
                         FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true, zoomScale = scale
@@ -4810,7 +4979,7 @@ private fun SinglePagePdfViewer(
                         val incomingOffsetY = if (activeVerticalOffset < 0f) activeVerticalOffset + pageStridePx else activeVerticalOffset - pageStridePx
                         Box(modifier = Modifier.fillMaxSize().graphicsLayer { translationY = incomingOffsetY }) {
                             PdfPageItem(
-                                controller, annotationState, null, incomingPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
+                                controller, annotationState, marginState, null, incomingPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
                                 penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
                                 null, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
                                 FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true, zoomScale = 1f
@@ -4823,7 +4992,7 @@ private fun SinglePagePdfViewer(
                 if (handoffPage != null && handoffPage in 0 until controller.pageCount) {
                     Box(modifier = Modifier.fillMaxSize().background(backgroundColor)) {
                         PdfPageItem(
-                            controller, annotationState, null, handoffPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
+                            controller, annotationState, marginState, null, handoffPage, pageAxis, DrawingTool.NONE, drawingConfig, stylusOnly,
                             penColorArgb, highlighterColorArgb, penWidthNorm, highlighterWidthNorm,
                             null, revealedTapeIds, overlayCallbacks, renderWidthPx, containerWidthDp, containerHeightDp,
                             FitMode.FIT_PAGE, darkMode, fillFullScreenBox = true, zoomScale = 1f
@@ -4840,6 +5009,7 @@ private fun SinglePagePdfViewer(
 private fun MultiPageFitViewer(
     controller: PdfController,
     annotationState: PdfAnnotationState,
+    marginState: PageMarginState,
     stylusTracker: StylusTracker,
     pageLocator: ViewportPageLocator,
     activeTool: DrawingTool,
@@ -5233,6 +5403,7 @@ private fun MultiPageFitViewer(
                             PdfPageItem(
                                 controller = controller,
                                 annotationState = annotationState,
+                                marginState = marginState,
                                 pageLocator = pageLocator,
                                 pageIndex = 0,
                                 crossPageAxis = pageAxis,
@@ -5283,6 +5454,7 @@ private fun MultiPageFitViewer(
                                             PdfPageItem(
                                                 controller = controller,
                                                 annotationState = annotationState,
+                                                marginState = marginState,
                                                 pageLocator = pageLocator,
                                                 pageIndex = pageIdx,
                                                 crossPageAxis = pageAxis,
@@ -5321,6 +5493,7 @@ private fun MultiPageFitViewer(
 private fun PdfPageItem(
     controller: PdfController,
     annotationState: PdfAnnotationState,
+    marginState: PageMarginState,
     pageLocator: ViewportPageLocator?,
     pageIndex: Int,
     crossPageAxis: CrossPageAxis,
@@ -5369,13 +5542,18 @@ private fun PdfPageItem(
     }
 
     val currentBitmap = bitmap
-    val aspectRatio = remember(currentBitmap, controller) {
+    val pdfAspectRatio = remember(currentBitmap, controller) {
         if (currentBitmap != null && currentBitmap.height > 0) currentBitmap.width.toFloat() / currentBitmap.height
         else controller.defaultAspectRatio
     }
+    val pageMargin = marginState.effectiveMargin(pageIndex)
+    val expandedAspectRatio = pageMargin.expandedAspectRatio(pdfAspectRatio)
 
     DisposableEffect(pageLocator, pageIndex) {
-        onDispose { pageLocator?.pageCoords?.remove(pageIndex) }
+        onDispose {
+            pageLocator?.pageCoords?.remove(pageIndex)
+            pageLocator?.pageMargins?.remove(pageIndex)
+        }
     }
 
     val paddingH = innerPaddingDp ?: if (fillFullScreenBox) 8.dp else 16.dp
@@ -5384,36 +5562,67 @@ private fun PdfPageItem(
     val maxPageHeight = (containerHeightDp - paddingV).coerceAtLeast(100.dp)
 
     val (pageWidthDp, pageHeightDp) = if (fitMode == FitMode.FIT_PAGE) {
-        val widthLimitedHeight = maxPageWidth / aspectRatio
+        val widthLimitedHeight = maxPageWidth / expandedAspectRatio
         if (widthLimitedHeight <= maxPageHeight) maxPageWidth to widthLimitedHeight
-        else (maxPageHeight * aspectRatio) to maxPageHeight
-    } else maxPageWidth to (maxPageWidth / aspectRatio)
+        else (maxPageHeight * expandedAspectRatio) to maxPageHeight
+    } else maxPageWidth to (maxPageWidth / expandedAspectRatio)
+
+    val pageBgColor = Color(resolveMarginPalette(darkMode, pageMargin.paperTone).bgArgb)
 
     Box(
         modifier = if (fillFullScreenBox) Modifier.fillMaxSize() else Modifier.fillMaxWidth().padding(vertical = verticalPaddingDp),
         contentAlignment = Alignment.Center
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .width(pageWidthDp)
                 .height(pageHeightDp)
                 .onGloballyPositioned { coords ->
                     if (pageLocator != null) {
                         pageLocator.pageCoords[pageIndex] = coords
-                        pageLocator.pageAspects[pageIndex] = aspectRatio
+                        pageLocator.pageAspects[pageIndex] = pdfAspectRatio
+                        pageLocator.pageMargins[pageIndex] = pageMargin
                     }
                 }
-                .background(if (darkMode != DarkMode.LIGHT) Color(0xFF141414) else Color.White),
-            contentAlignment = Alignment.Center
+                .background(pageBgColor),
+            contentAlignment = Alignment.TopStart
         ) {
             if (currentBitmap != null) {
+                val density = LocalDensity.current
+                val expW = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
+                val expH = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+                val metrics = PageMarginTransform.canvasMetrics(expW, expH, pageMargin)
+
+                if (pageMargin.hasExpansion) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawMarginPaperBackground(pageMargin, metrics, darkMode)
+                    }
+                }
+
                 Image(
                     bitmap = currentBitmap.asImageBitmap(),
                     contentDescription = "Sayfa ${pageIndex + 1}",
-                    contentScale = ContentScale.Fit,
+                    contentScale = ContentScale.FillBounds,
                     colorFilter = colorFilter,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = if (pageMargin.hasExpansion) {
+                        Modifier
+                            .offset {
+                                IntOffset(
+                                    metrics.pdfOriginX.roundToInt(),
+                                    metrics.pdfOriginY.roundToInt()
+                                )
+                            }
+                            .unboundedExactSize(metrics.pdfW, metrics.pdfH)
+                    } else {
+                        Modifier.fillMaxSize()
+                    }
                 )
+
+                if (pageMargin.hasExpansion) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawMarginPdfBoundaryDivider(pageMargin, metrics, darkMode)
+                    }
+                }
 
                 drawingConfig.layerOrder.forEach { layer ->
                     when (layer) {
@@ -5431,6 +5640,7 @@ private fun PdfPageItem(
                                 onUpdateImageNote = { p, item -> annotationState.updateImageNote(p, item) },
                                 onMoveImageToPage = overlayCallbacks.onMoveImageToPage,
                                 onDeleteImageNote = { p, id -> annotationState.removeImageNote(p, id) },
+                                pageMargin = pageMargin,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -5462,6 +5672,7 @@ private fun PdfPageItem(
                                     )
                                 },
                                 zoomScale = zoomScale,
+                                pageMargin = pageMargin,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -5480,6 +5691,7 @@ private fun PdfPageItem(
                                 onUpdateTextNote = { p, item -> annotationState.updateTextNote(p, item) },
                                 onMoveTextToPage = overlayCallbacks.onMoveTextToPage,
                                 onDeleteTextNote = { p, id -> annotationState.removeTextNote(p, id) },
+                                pageMargin = pageMargin,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -5500,10 +5712,13 @@ private fun PdfPageItem(
                     onUpdateStudyTape = { p, item -> annotationState.updateStudyTape(p, item) },
                     onMoveTapeToPage = overlayCallbacks.onMoveTapeToPage,
                     onDeleteStudyTape = { p, id -> annotationState.removeStudyTape(p, id) },
+                    pageMargin = pageMargin,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
-                CircularProgressIndicator()
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
             }
         }
     }

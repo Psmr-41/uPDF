@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -519,6 +520,24 @@ private const val MAGNETIC_RELEASE_THRESHOLD = 0.72f
 private val HANDLE_PAD_DP = 48.dp
 private val ROTATE_KNOB_GAP_DP = 24.dp
 
+internal fun isRotatedBoxVisibleInCanvas(
+    centerX: Float,
+    centerY: Float,
+    width: Float,
+    height: Float,
+    rotationDeg: Float,
+    canvasW: Float,
+    canvasH: Float
+): Boolean {
+    val rad = Math.toRadians(normalizeAngleDeg(rotationDeg).toDouble())
+    val cosR = abs(cos(rad).toFloat())
+    val sinR = abs(sin(rad).toFloat())
+    val halfW = (width * cosR + height * sinR) * 0.5f
+    val halfH = (width * sinR + height * cosR) * 0.5f
+    return (centerX + halfW) > 0f && (centerX - halfW) < canvasW &&
+            (centerY + halfH) > 0f && (centerY - halfH) < canvasH
+}
+
 // =========================================================================
 // 1. Bağımsız Görsel Katmanı
 // =========================================================================
@@ -536,6 +555,7 @@ fun PageImageOverlayLayer(
     onUpdateImageNote: (pageIndex: Int, item: ImageNoteItem) -> Unit,
     onMoveImageToPage: ((fromPage: Int, toPage: Int, movedItem: ImageNoteItem) -> Unit)? = null,
     onDeleteImageNote: (pageIndex: Int, id: Long) -> Unit,
+    pageMargin: PageMarginConfig = PageMarginConfig.NONE,
     modifier: Modifier = Modifier
 ) {
     if (imageNotes.isEmpty()) return
@@ -544,31 +564,64 @@ fun PageImageOverlayLayer(
         modifier = modifier.onGloballyPositioned { pageCoords = it }
     ) {
         val density = LocalDensity.current
-        val pageW = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
-        val pageH = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+        val expW = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
+        val expH = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+        val metrics = PageMarginTransform.canvasMetrics(expW, expH, pageMargin)
 
-        imageNotes.forEach { img ->
-            key(img.id) {
+        val selectedItem = if (editable && selectedItemId != null) {
+            imageNotes.firstOrNull { it.id == selectedItemId }
+        } else null
+
+        Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+            imageNotes.forEach { img ->
+                if (img.id == selectedItem?.id) return@forEach
+                key(img.id) {
+                    OverlayImageBox(
+                        item = img,
+                        pageIndex = pageIndex,
+                        pageCount = pageCount,
+                        crossPageAxis = crossPageAxis,
+                        metrics = metrics,
+                        pageCoordsProvider = { pageCoords },
+                        editable = editable,
+                        selected = false,
+                        onSelect = { onSelectItem(img.id) },
+                        onEditCrop = { onEditImageCrop(pageIndex, img) },
+                        onDuplicate = { onDuplicateImage(pageIndex, img) },
+                        onUpdate = { updated -> onUpdateImageNote(pageIndex, updated) },
+                        onMoveToPage = onMoveImageToPage?.let { mover ->
+                            { targetPage, moved -> mover(pageIndex, targetPage, moved) }
+                        },
+                        onDelete = {
+                            onSelectItem(null)
+                            onDeleteImageNote(pageIndex, img.id)
+                        }
+                    )
+                }
+            }
+        }
+
+        if (selectedItem != null) {
+            key(selectedItem.id) {
                 OverlayImageBox(
-                    item = img,
+                    item = selectedItem,
                     pageIndex = pageIndex,
                     pageCount = pageCount,
                     crossPageAxis = crossPageAxis,
-                    pageW = pageW,
-                    pageH = pageH,
+                    metrics = metrics,
                     pageCoordsProvider = { pageCoords },
                     editable = editable,
-                    selected = editable && selectedItemId == img.id,
-                    onSelect = { onSelectItem(img.id) },
-                    onEditCrop = { onEditImageCrop(pageIndex, img) },
-                    onDuplicate = { onDuplicateImage(pageIndex, img) },
+                    selected = true,
+                    onSelect = { onSelectItem(selectedItem.id) },
+                    onEditCrop = { onEditImageCrop(pageIndex, selectedItem) },
+                    onDuplicate = { onDuplicateImage(pageIndex, selectedItem) },
                     onUpdate = { updated -> onUpdateImageNote(pageIndex, updated) },
                     onMoveToPage = onMoveImageToPage?.let { mover ->
                         { targetPage, moved -> mover(pageIndex, targetPage, moved) }
                     },
                     onDelete = {
                         onSelectItem(null)
-                        onDeleteImageNote(pageIndex, img.id)
+                        onDeleteImageNote(pageIndex, selectedItem.id)
                     }
                 )
             }
@@ -593,35 +646,68 @@ fun PageTextOverlayLayer(
     onUpdateTextNote: (pageIndex: Int, item: TextNoteItem) -> Unit,
     onMoveTextToPage: ((fromPage: Int, toPage: Int, movedItem: TextNoteItem) -> Unit)? = null,
     onDeleteTextNote: (pageIndex: Int, id: Long) -> Unit,
+    pageMargin: PageMarginConfig = PageMarginConfig.NONE,
     modifier: Modifier = Modifier
 ) {
     if (textNotes.isEmpty()) return
     BoxWithConstraints(modifier = modifier) {
         val density = LocalDensity.current
-        val pageW = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
-        val pageH = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+        val expW = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
+        val expH = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+        val metrics = PageMarginTransform.canvasMetrics(expW, expH, pageMargin)
 
-        textNotes.forEach { note ->
-            key(note.id) {
+        val selectedItem = if (editable && selectedItemId != null) {
+            textNotes.firstOrNull { it.id == selectedItemId }
+        } else null
+
+        Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+            textNotes.forEach { note ->
+                if (note.id == selectedItem?.id) return@forEach
+                key(note.id) {
+                    OverlayTextBox(
+                        item = note,
+                        pageIndex = pageIndex,
+                        pageCount = pageCount,
+                        crossPageAxis = crossPageAxis,
+                        metrics = metrics,
+                        editable = editable,
+                        selected = false,
+                        onSelect = { onSelectItem(note.id) },
+                        onEdit = { onEditTextNote(pageIndex, note) },
+                        onDuplicate = { onDuplicateText(pageIndex, note) },
+                        onUpdate = { updated -> onUpdateTextNote(pageIndex, updated) },
+                        onMoveToPage = onMoveTextToPage?.let { mover ->
+                            { targetPage, moved -> mover(pageIndex, targetPage, moved) }
+                        },
+                        onDelete = {
+                            onSelectItem(null)
+                            onDeleteTextNote(pageIndex, note.id)
+                        }
+                    )
+                }
+            }
+        }
+
+        if (selectedItem != null) {
+            key(selectedItem.id) {
                 OverlayTextBox(
-                    item = note,
+                    item = selectedItem,
                     pageIndex = pageIndex,
                     pageCount = pageCount,
                     crossPageAxis = crossPageAxis,
-                    pageW = pageW,
-                    pageH = pageH,
+                    metrics = metrics,
                     editable = editable,
-                    selected = editable && selectedItemId == note.id,
-                    onSelect = { onSelectItem(note.id) },
-                    onEdit = { onEditTextNote(pageIndex, note) },
-                    onDuplicate = { onDuplicateText(pageIndex, note) },
+                    selected = true,
+                    onSelect = { onSelectItem(selectedItem.id) },
+                    onEdit = { onEditTextNote(pageIndex, selectedItem) },
+                    onDuplicate = { onDuplicateText(pageIndex, selectedItem) },
                     onUpdate = { updated -> onUpdateTextNote(pageIndex, updated) },
                     onMoveToPage = onMoveTextToPage?.let { mover ->
                         { targetPage, moved -> mover(pageIndex, targetPage, moved) }
                     },
                     onDelete = {
                         onSelectItem(null)
-                        onDeleteTextNote(pageIndex, note.id)
+                        onDeleteTextNote(pageIndex, selectedItem.id)
                     }
                 )
             }
@@ -647,36 +733,70 @@ fun PageTapeOverlayLayer(
     onUpdateStudyTape: (pageIndex: Int, item: StudyTapeItem) -> Unit,
     onMoveTapeToPage: ((fromPage: Int, toPage: Int, movedItem: StudyTapeItem) -> Unit)? = null,
     onDeleteStudyTape: (pageIndex: Int, id: Long) -> Unit,
+    pageMargin: PageMarginConfig = PageMarginConfig.NONE,
     modifier: Modifier = Modifier
 ) {
     if (studyTapes.isEmpty()) return
     BoxWithConstraints(modifier = modifier) {
         val density = LocalDensity.current
-        val pageW = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
-        val pageH = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+        val expW = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
+        val expH = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+        val metrics = PageMarginTransform.canvasMetrics(expW, expH, pageMargin)
 
-        studyTapes.forEach { tape ->
-            key(tape.id) {
+        val selectedItem = if (editMode == OverlayEditMode.EDIT_TAPE && selectedItemId != null) {
+            studyTapes.firstOrNull { it.id == selectedItemId }
+        } else null
+
+        Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+            studyTapes.forEach { tape ->
+                if (tape.id == selectedItem?.id) return@forEach
+                key(tape.id) {
+                    OverlayStudyTapeBox(
+                        item = tape,
+                        pageIndex = pageIndex,
+                        pageCount = pageCount,
+                        crossPageAxis = crossPageAxis,
+                        metrics = metrics,
+                        editMode = editMode,
+                        selected = false,
+                        isRevealed = tape.id in revealedTapeIds,
+                        onToggleReveal = { onToggleTapeReveal(tape.id) },
+                        onSelect = { onSelectItem(tape.id) },
+                        onDuplicate = { onDuplicateTape(pageIndex, tape) },
+                        onUpdate = { updated -> onUpdateStudyTape(pageIndex, updated) },
+                        onMoveToPage = onMoveTapeToPage?.let { mover ->
+                            { targetPage, moved -> mover(pageIndex, targetPage, moved) }
+                        },
+                        onDelete = {
+                            onSelectItem(null)
+                            onDeleteStudyTape(pageIndex, tape.id)
+                        }
+                    )
+                }
+            }
+        }
+
+        if (selectedItem != null) {
+            key(selectedItem.id) {
                 OverlayStudyTapeBox(
-                    item = tape,
+                    item = selectedItem,
                     pageIndex = pageIndex,
                     pageCount = pageCount,
                     crossPageAxis = crossPageAxis,
-                    pageW = pageW,
-                    pageH = pageH,
+                    metrics = metrics,
                     editMode = editMode,
-                    selected = editMode == OverlayEditMode.EDIT_TAPE && selectedItemId == tape.id,
-                    isRevealed = tape.id in revealedTapeIds,
-                    onToggleReveal = { onToggleTapeReveal(tape.id) },
-                    onSelect = { onSelectItem(tape.id) },
-                    onDuplicate = { onDuplicateTape(pageIndex, tape) },
+                    selected = true,
+                    isRevealed = selectedItem.id in revealedTapeIds,
+                    onToggleReveal = { onToggleTapeReveal(selectedItem.id) },
+                    onSelect = { onSelectItem(selectedItem.id) },
+                    onDuplicate = { onDuplicateTape(pageIndex, selectedItem) },
                     onUpdate = { updated -> onUpdateStudyTape(pageIndex, updated) },
                     onMoveToPage = onMoveTapeToPage?.let { mover ->
                         { targetPage, moved -> mover(pageIndex, targetPage, moved) }
                     },
                     onDelete = {
                         onSelectItem(null)
-                        onDeleteStudyTape(pageIndex, tape.id)
+                        onDeleteStudyTape(pageIndex, selectedItem.id)
                     }
                 )
             }
@@ -708,8 +828,7 @@ private fun OverlayImageBox(
     pageIndex: Int,
     pageCount: Int,
     crossPageAxis: CrossPageAxis,
-    pageW: Float,
-    pageH: Float,
+    metrics: MarginCanvasMetrics,
     pageCoordsProvider: () -> LayoutCoordinates?,
     editable: Boolean,
     selected: Boolean,
@@ -720,6 +839,13 @@ private fun OverlayImageBox(
     onMoveToPage: ((targetPage: Int, movedItem: ImageNoteItem) -> Unit)?,
     onDelete: () -> Unit
 ) {
+    val expW = metrics.expW
+    val expH = metrics.expH
+    val pdfW = metrics.pdfW
+    val pdfH = metrics.pdfH
+    val originX = metrics.pdfOriginX
+    val originY = metrics.pdfOriginY
+
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val padPx = with(density) { HANDLE_PAD_DP.toPx() }
@@ -727,10 +853,10 @@ private fun OverlayImageBox(
     val magThresholdPx = with(density) { 68.dp.toPx() }
     val minVisiblePx = with(density) { 36.dp.toPx() }
 
-    val minW = pageW * 0.08f
-    val minH = pageH * 0.05f
-    val maxW = pageW * 2.0f
-    val maxH = pageH * 2.0f
+    val minW = pdfW * 0.08f
+    val minH = pdfH * 0.05f
+    val maxW = expW * 2.0f
+    val maxH = expH * 2.0f
 
     var bitmap by remember(item.filePath, item.cropLeft, item.cropTop, item.cropRight, item.cropBottom) {
         mutableStateOf<Bitmap?>(null)
@@ -739,12 +865,12 @@ private fun OverlayImageBox(
         bitmap = withContext(Dispatchers.IO) { loadCroppedOverlayBitmap(item) }
     }
 
-    val aspect = resolveImageAspectRatio(bitmap, item, pageW, pageH)
-    val savedW = (item.widthNorm * pageW).coerceAtLeast(1f)
-    val savedH = (item.heightNorm * pageH).coerceAtLeast(1f)
+    val aspect = resolveImageAspectRatio(bitmap, item, pdfW, pdfH)
+    val savedW = (item.widthNorm * pdfW).coerceAtLeast(1f)
+    val savedH = (item.heightNorm * pdfH).coerceAtLeast(1f)
     val (baseW, baseH) = computeProportionalImageSize(savedW, aspect, minW, minH, maxW, maxH)
-    val baseX = item.xNorm * pageW + (savedW - baseW) * 0.5f
-    val baseY = item.yNorm * pageH + (savedH - baseH) * 0.5f
+    val baseX = originX + item.xNorm * pdfW + (savedW - baseW) * 0.5f
+    val baseY = originY + item.yNorm * pdfH + (savedH - baseH) * 0.5f
     val baseTransform = ImageLiveTransform(
         x = baseX,
         y = baseY,
@@ -760,23 +886,29 @@ private fun OverlayImageBox(
     var wasSnapped by remember(item.id) { mutableStateOf(false) }
     var activeCornerSession by remember(item.id) { mutableStateOf<CornerResizeSession?>(null) }
 
+    val isInteracting = liveTransform != null
     val activeTransform = liveTransform ?: baseTransform
     val liveW = activeTransform.width
     val liveH = activeTransform.height
-    val (minX, maxX) = computeLooseImageAxisBounds(liveW, pageW, minVisibleDpPx = minVisiblePx)
-    val (minY, maxY) = computeLooseImageAxisBounds(liveH, pageH, minVisibleDpPx = minVisiblePx)
+    val (minX, maxX) = computeLooseImageAxisBounds(liveW, expW, minVisibleDpPx = minVisiblePx)
+    val (minY, maxY) = computeLooseImageAxisBounds(liveH, expH, minVisibleDpPx = minVisiblePx)
 
     val canPrev = onMoveToPage != null && pageIndex > 0
     val canNext = onMoveToPage != null && pageIndex < pageCount - 1
 
-    val liveX = when {
+    // Pasif gösterimde dışarıda kalan kenar boşluğu görsellerini coerce etmeden kendi konumunda koru
+    val liveX = if (!isInteracting) {
+        activeTransform.x
+    } else when {
         crossPageAxis == CrossPageAxis.HORIZONTAL && canPrev && activeTransform.x < minX ->
             minX + ((activeTransform.x - minX) * 0.24f).coerceAtLeast(-22f)
         crossPageAxis == CrossPageAxis.HORIZONTAL && canNext && activeTransform.x > maxX ->
             maxX + ((activeTransform.x - maxX) * 0.24f).coerceAtMost(22f)
         else -> activeTransform.x.coerceIn(minX, maxX)
     }
-    val liveY = when {
+    val liveY = if (!isInteracting) {
+        activeTransform.y
+    } else when {
         crossPageAxis == CrossPageAxis.VERTICAL && canPrev && activeTransform.y < minY ->
             minY + ((activeTransform.y - minY) * 0.24f).coerceAtLeast(-22f)
         crossPageAxis == CrossPageAxis.VERTICAL && canNext && activeTransform.y > maxY ->
@@ -784,6 +916,27 @@ private fun OverlayImageBox(
         else -> activeTransform.y.coerceIn(minY, maxY)
     }
     val liveRot = normalizeAngleDeg(activeTransform.rotationDeg)
+    val centerX = liveX + liveW * 0.5f
+    val centerY = liveY + liveH * 0.5f
+
+    val isVisibleInCanvas = isInteracting || isRotatedBoxVisibleInCanvas(
+        centerX = centerX,
+        centerY = centerY,
+        width = liveW,
+        height = liveH,
+        rotationDeg = liveRot,
+        canvasW = expW,
+        canvasH = expH
+    )
+
+    DisposableEffect(selected, item.id, isVisibleInCanvas) {
+        if (!isVisibleInCanvas && selected) {
+            OverlayGestureState.clearSelectionBounds(item.id)
+        }
+        onDispose { if (selected) OverlayGestureState.clearSelectionBounds(item.id) }
+    }
+
+    if (!isVisibleInCanvas) return
 
     val latestItem by rememberUpdatedState(item)
     val latestOnUpdate by rememberUpdatedState(onUpdate)
@@ -814,15 +967,9 @@ private fun OverlayImageBox(
     val rotBoundH = abs(liveW * sinR) + abs(liveH * cosR)
     val outerW = rotBoundW + padPx * 2f
     val outerH = rotBoundH + padPx * 2f
-    val centerX = liveX + liveW * 0.5f
-    val centerY = liveY + liveH * 0.5f
-
-    DisposableEffect(selected, item.id) {
-        onDispose { if (selected) OverlayGestureState.clearSelectionBounds(item.id) }
-    }
 
     val bodyGestureMod = if (editable) {
-        Modifier.pointerInput(item.id, pageW, pageH, pageIndex, pageCount) {
+        Modifier.pointerInput(item.id, expW, expH, pdfW, pdfH, originX, originY, pageIndex, pageCount) {
             awaitEachGesture {
                 val firstDown = awaitFirstDown(requireUnconsumed = false)
                 firstDown.consume()
@@ -878,8 +1025,8 @@ private fun OverlayImageBox(
                                 )
                                 val refCx = ref.state.x + ref.state.width * 0.5f
                                 val refCy = ref.state.y + ref.state.height * 0.5f
-                                val (loX, hiX) = computeLooseImageAxisBounds(nw, pageW, minVisibleDpPx = minVisiblePx)
-                                val (loY, hiY) = computeLooseImageAxisBounds(nh, pageH, minVisibleDpPx = minVisiblePx)
+                                val (loX, hiX) = computeLooseImageAxisBounds(nw, expW, minVisibleDpPx = minVisiblePx)
+                                val (loY, hiY) = computeLooseImageAxisBounds(nh, expH, minVisibleDpPx = minVisiblePx)
                                 val nx = (refCx + panDelta.x - nw * 0.5f).coerceIn(loX, hiX)
                                 val ny = (refCy + panDelta.y - nh * 0.5f).coerceIn(loY, hiY)
                                 current = ImageLiveTransform(
@@ -913,8 +1060,8 @@ private fun OverlayImageBox(
                                     rawY = rawY,
                                     itemW = startBase.width,
                                     itemH = startBase.height,
-                                    pageW = pageW,
-                                    pageH = pageH,
+                                    pageW = expW,
+                                    pageH = expH,
                                     canPrev = latestOnMove != null && pageIndex > 0,
                                     canNext = latestOnMove != null && pageIndex < pageCount - 1,
                                     thresholdPx = magThresholdPx
@@ -926,8 +1073,8 @@ private fun OverlayImageBox(
                                 }
                                 readyTicked = isReady
 
-                                val (loX, hiX) = computeLooseImageAxisBounds(startBase.width, pageW, minVisibleDpPx = minVisiblePx)
-                                val (loY, hiY) = computeLooseImageAxisBounds(startBase.height, pageH, minVisibleDpPx = minVisiblePx)
+                                val (loX, hiX) = computeLooseImageAxisBounds(startBase.width, expW, minVisibleDpPx = minVisiblePx)
+                                val (loY, hiY) = computeLooseImageAxisBounds(startBase.height, expH, minVisibleDpPx = minVisiblePx)
                                 val allowOverX = latestAxis == CrossPageAxis.HORIZONTAL &&
                                         ((latestOnMove != null && pageIndex > 0 && rawX < loX) ||
                                                 (latestOnMove != null && pageIndex < pageCount - 1 && rawX > hiX))
@@ -951,29 +1098,29 @@ private fun OverlayImageBox(
                     val finalW = current.width
                     val finalH = current.height
                     val finalRot = snapCardinalAngle(current.rotationDeg).first
-                    val newW = finalW / pageW
-                    val newH = finalH / pageH
+                    val newW = finalW / pdfW
+                    val newH = finalH / pdfH
 
                     val pullNow = magneticPull
                     val mover = latestOnMove
                     if (pullNow != null && pullNow.progress >= MAGNETIC_RELEASE_THRESHOLD && mover != null) {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         val targetPage = pageIndex + pullNow.direction
-                        val (loX, hiX) = computeLooseImageAxisBounds(finalW, pageW, minVisibleDpPx = minVisiblePx)
-                        val (loY, hiY) = computeLooseImageAxisBounds(finalH, pageH, minVisibleDpPx = minVisiblePx)
+                        val (loX, hiX) = computeLooseImageAxisBounds(finalW, expW, minVisibleDpPx = minVisiblePx)
+                        val (loY, hiY) = computeLooseImageAxisBounds(finalH, expH, minVisibleDpPx = minVisiblePx)
                         val entryX = when {
                             latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction > 0 ->
-                                (0.03f).coerceIn(loX / pageW, hiX / pageW)
+                                0.03f
                             latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction < 0 ->
-                                (0.97f - newW).coerceIn(loX / pageW, hiX / pageW)
-                            else -> (current.x / pageW).coerceIn(loX / pageW, hiX / pageW)
+                                (0.97f - newW).coerceIn(-newW * 0.5f, 0.95f)
+                            else -> (current.x.coerceIn(loX, hiX) - originX) / pdfW
                         }
                         val entryY = when {
                             latestAxis == CrossPageAxis.VERTICAL && pullNow.direction > 0 ->
-                                (0.03f).coerceIn(loY / pageH, hiY / pageH)
+                                0.03f
                             latestAxis == CrossPageAxis.VERTICAL && pullNow.direction < 0 ->
-                                (0.97f - newH).coerceIn(loY / pageH, hiY / pageH)
-                            else -> (current.y / pageH).coerceIn(loY / pageH, hiY / pageH)
+                                (0.97f - newH).coerceIn(-newH * 0.5f, 0.95f)
+                            else -> (current.y.coerceIn(loY, hiY) - originY) / pdfH
                         }
                         liveTransform = null
                         magneticPull = null
@@ -988,10 +1135,10 @@ private fun OverlayImageBox(
                             )
                         )
                     } else {
-                        val (loX, hiX) = computeLooseImageAxisBounds(finalW, pageW, minVisibleDpPx = minVisiblePx)
-                        val (loY, hiY) = computeLooseImageAxisBounds(finalH, pageH, minVisibleDpPx = minVisiblePx)
-                        val nx = current.x.coerceIn(loX, hiX) / pageW
-                        val ny = current.y.coerceIn(loY, hiY) / pageH
+                        val (loX, hiX) = computeLooseImageAxisBounds(finalW, expW, minVisibleDpPx = minVisiblePx)
+                        val (loY, hiY) = computeLooseImageAxisBounds(finalH, expH, minVisibleDpPx = minVisiblePx)
+                        val nx = (current.x.coerceIn(loX, hiX) - originX) / pdfW
+                        val ny = (current.y.coerceIn(loY, hiY) - originY) / pdfH
                         liveTransform = null
                         magneticPull = null
                         latestOnUpdate(
@@ -1090,8 +1237,8 @@ private fun OverlayImageBox(
                             maxWidthPx = maxW,
                             maxHeightPx = maxH
                         )
-                        val (loX, hiX) = computeLooseImageAxisBounds(resized.width, pageW, minVisibleDpPx = minVisiblePx)
-                        val (loY, hiY) = computeLooseImageAxisBounds(resized.height, pageH, minVisibleDpPx = minVisiblePx)
+                        val (loX, hiX) = computeLooseImageAxisBounds(resized.width, expW, minVisibleDpPx = minVisiblePx)
+                        val (loY, hiY) = computeLooseImageAxisBounds(resized.height, expH, minVisibleDpPx = minVisiblePx)
                         liveTransform = ImageLiveTransform(
                             x = resized.x.coerceIn(loX, hiX),
                             y = resized.y.coerceIn(loY, hiY),
@@ -1105,14 +1252,14 @@ private fun OverlayImageBox(
                         activeCornerSession = null
                         liveTransform = null
                         if (finalT != null) {
-                            val (loX, hiX) = computeLooseImageAxisBounds(finalT.width, pageW, minVisibleDpPx = minVisiblePx)
-                            val (loY, hiY) = computeLooseImageAxisBounds(finalT.height, pageH, minVisibleDpPx = minVisiblePx)
+                            val (loX, hiX) = computeLooseImageAxisBounds(finalT.width, expW, minVisibleDpPx = minVisiblePx)
+                            val (loY, hiY) = computeLooseImageAxisBounds(finalT.height, expH, minVisibleDpPx = minVisiblePx)
                             latestOnUpdate(
                                 latestItem.copy(
-                                    xNorm = finalT.x.coerceIn(loX, hiX) / pageW,
-                                    yNorm = finalT.y.coerceIn(loY, hiY) / pageH,
-                                    widthNorm = finalT.width / pageW,
-                                    heightNorm = finalT.height / pageH,
+                                    xNorm = (finalT.x.coerceIn(loX, hiX) - originX) / pdfW,
+                                    yNorm = (finalT.y.coerceIn(loY, hiY) - originY) / pdfH,
+                                    widthNorm = finalT.width / pdfW,
+                                    heightNorm = finalT.height / pdfH,
                                     rotationDeg = normalizeAngleDeg(finalT.rotationDeg)
                                 )
                             )
@@ -1178,8 +1325,7 @@ private fun OverlayTextBox(
     pageIndex: Int,
     pageCount: Int,
     crossPageAxis: CrossPageAxis,
-    pageW: Float,
-    pageH: Float,
+    metrics: MarginCanvasMetrics,
     editable: Boolean,
     selected: Boolean,
     onSelect: () -> Unit,
@@ -1189,6 +1335,13 @@ private fun OverlayTextBox(
     onMoveToPage: ((targetPage: Int, movedItem: TextNoteItem) -> Unit)?,
     onDelete: () -> Unit
 ) {
+    val expW = metrics.expW
+    val expH = metrics.expH
+    val pdfW = metrics.pdfW
+    val pdfH = metrics.pdfH
+    val originX = metrics.pdfOriginX
+    val originY = metrics.pdfOriginY
+
     val context = LocalContext.current
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -1212,28 +1365,61 @@ private fun OverlayTextBox(
     var wasSnapped by remember(item.id) { mutableStateOf(false) }
     var lastTapMs by remember(item.id) { mutableLongStateOf(0L) }
 
-    val liveW = ((item.widthNorm * pageW + resizeDw) * pinchScale).coerceIn(pageW * 0.14f, pageW * 0.94f)
+    val isInteracting = dragDx != 0f || dragDy != 0f || resizeDw != 0f || pinchScale != 1f || rotDelta != 0f
+    val minBoxW = pdfW * 0.14f
+    val maxBoxW = expW * 0.94f
+    val liveW = ((item.widthNorm * pdfW + resizeDw) * pinchScale).coerceIn(minBoxW, maxBoxW.coerceAtLeast(minBoxW))
     val liveH = measuredH.coerceAtLeast(28f)
-    val rawX = item.xNorm * pageW + dragDx
-    val rawY = item.yNorm * pageH + dragDy
+    val rawX = originX + item.xNorm * pdfW + dragDx
+    val rawY = originY + item.yNorm * pdfH + dragDy
 
     val canPrev = onMoveToPage != null && pageIndex > 0
     val canNext = onMoveToPage != null && pageIndex < pageCount - 1
 
-    val liveX = when {
+    // Pasif gösterimde dışarıda kalan kenar boşluğu metinlerini coerce etmeden koru
+    val liveX = if (!isInteracting) {
+        rawX
+    } else when {
         crossPageAxis == CrossPageAxis.HORIZONTAL && canPrev && rawX < 0f -> (rawX * 0.24f).coerceAtLeast(-22f)
-        crossPageAxis == CrossPageAxis.HORIZONTAL && canNext && rawX + liveW > pageW ->
-            (pageW - liveW) + ((rawX + liveW - pageW) * 0.24f).coerceAtMost(22f)
-        else -> rawX.coerceIn(0f, (pageW - liveW).coerceAtLeast(0f))
+        crossPageAxis == CrossPageAxis.HORIZONTAL && canNext && rawX + liveW > expW ->
+            (expW - liveW) + ((rawX + liveW - expW) * 0.24f).coerceAtMost(22f)
+        else -> rawX.coerceIn(0f, (expW - liveW).coerceAtLeast(0f))
     }
-    val liveY = when {
+    val liveY = if (!isInteracting) {
+        rawY
+    } else when {
         crossPageAxis == CrossPageAxis.VERTICAL && canPrev && rawY < 0f -> (rawY * 0.24f).coerceAtLeast(-22f)
-        crossPageAxis == CrossPageAxis.VERTICAL && canNext && rawY + liveH > pageH ->
-            (pageH - liveH).coerceAtLeast(0f) + ((rawY + liveH - pageH) * 0.24f).coerceAtMost(22f)
-        else -> rawY.coerceIn(0f, (pageH - 28f).coerceAtLeast(0f))
+        crossPageAxis == CrossPageAxis.VERTICAL && canNext && rawY + liveH > expH ->
+            (expH - liveH).coerceAtLeast(0f) + ((rawY + liveH - expH) * 0.24f).coerceAtMost(22f)
+        else -> rawY.coerceIn(0f, (expH - 28f).coerceAtLeast(0f))
     }
     val liveRot = normalizeAngleDeg(item.rotationDeg + rotDelta)
     val latestLiveRot by rememberUpdatedState(liveRot)
+
+    val centerX = liveX + liveW * 0.5f
+    val centerY = liveY + liveH * 0.5f
+    val estimatedVisH = max(
+        liveH,
+        (item.fontSizeNorm * pdfW * 1.45f * (item.text.count { it == '\n' } + 1)).coerceAtLeast(28f)
+    )
+    val isVisibleInCanvas = isInteracting || isRotatedBoxVisibleInCanvas(
+        centerX = centerX,
+        centerY = liveY + estimatedVisH * 0.5f,
+        width = liveW,
+        height = estimatedVisH,
+        rotationDeg = liveRot,
+        canvasW = expW,
+        canvasH = expH
+    )
+
+    DisposableEffect(selected, item.id, isVisibleInCanvas) {
+        if (!isVisibleInCanvas && selected) {
+            OverlayGestureState.clearSelectionBounds(item.id)
+        }
+        onDispose { if (selected) OverlayGestureState.clearSelectionBounds(item.id) }
+    }
+
+    if (!isVisibleInCanvas) return
 
     val rad = Math.toRadians(liveRot.toDouble())
     val cosR = cos(rad).toFloat()
@@ -1242,19 +1428,13 @@ private fun OverlayTextBox(
     val rotBoundH = abs(liveW * sinR) + abs(liveH * cosR)
     val outerW = rotBoundW + padPx * 2f
     val outerH = rotBoundH + padPx * 2f
-    val centerX = liveX + liveW * 0.5f
-    val centerY = liveY + liveH * 0.5f
 
-    val liveFontPx = (item.fontSizeNorm * pinchScale * pageW).coerceIn(9f, 110f)
+    val liveFontPx = (item.fontSizeNorm * pinchScale * pdfW).coerceIn(9f, 110f)
     val fontSizeSp = with(density) { liveFontPx.toSp() }
     val fontFamily = remember(item.fontId) { CustomFontStore.resolveComposeFontFamily(context, item.fontId) }
 
-    DisposableEffect(selected, item.id) {
-        onDispose { if (selected) OverlayGestureState.selectedItemBoundsInRoot = null }
-    }
-
     val bodyGestureMod = if (editable) {
-        Modifier.pointerInput(item.id, pageW, pageH, pageIndex, pageCount) {
+        Modifier.pointerInput(item.id, expW, expH, pdfW, pdfH, originX, originY, pageIndex, pageCount) {
             awaitEachGesture {
                 val firstDown = awaitFirstDown(requireUnconsumed = false)
                 firstDown.consume()
@@ -1288,9 +1468,9 @@ private fun OverlayTextBox(
                             dragDx += dParent.x; dragDy += dParent.y
 
                             val cur = latestItem
-                            val cw = (cur.widthNorm * pageW).coerceIn(pageW * 0.14f, pageW * 0.94f)
-                            val rx = cur.xNorm * pageW + dragDx
-                            val ry = cur.yNorm * pageH + dragDy
+                            val cw = (cur.widthNorm * pdfW).coerceIn(minBoxW, maxBoxW.coerceAtLeast(minBoxW))
+                            val rx = originX + cur.xNorm * pdfW + dragDx
+                            val ry = originY + cur.yNorm * pdfH + dragDy
 
                             val pull = computeMagneticPull(
                                 axis = latestAxis,
@@ -1298,8 +1478,8 @@ private fun OverlayTextBox(
                                 rawY = ry,
                                 itemW = cw,
                                 itemH = measuredH,
-                                pageW = pageW,
-                                pageH = pageH,
+                                pageW = expW,
+                                pageH = expH,
                                 canPrev = latestOnMove != null && pageIndex > 0,
                                 canNext = latestOnMove != null && pageIndex < pageCount - 1,
                                 thresholdPx = magThresholdPx
@@ -1325,32 +1505,38 @@ private fun OverlayTextBox(
                     }
                 } else if (moved) {
                     val cur = latestItem
-                    val newW = ((cur.widthNorm * pageW * pinchScale) / pageW).coerceIn(0.14f, 0.94f)
+                    val maxWNorm = (maxBoxW / pdfW).coerceAtLeast(0.14f)
+                    val newW = (cur.widthNorm * pinchScale).coerceIn(0.14f, maxWNorm)
+                    val newWPx = newW * pdfW
                     val newFs = (cur.fontSizeNorm * pinchScale).coerceIn(0.012f, 0.075f)
                     val finalRot = snapCardinalAngle(cur.rotationDeg + rotDelta).first
-                    val rx = cur.xNorm * pageW + dragDx
-                    val ry = cur.yNorm * pageH + dragDy
+                    val rx = originX + cur.xNorm * pdfW + dragDx
+                    val ry = originY + cur.yNorm * pdfH + dragDy
 
                     val pullNow = magneticPull
                     val mover = latestOnMove
                     if (pullNow != null && pullNow.progress >= MAGNETIC_RELEASE_THRESHOLD && mover != null) {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         val targetPage = pageIndex + pullNow.direction
+                        val clampedRxPdf = (rx.coerceIn(0f, (expW - newWPx).coerceAtLeast(0f)) - originX) / pdfW
+                        val clampedRyPdf = (ry.coerceIn(0f, (expH - 28f).coerceAtLeast(0f)) - originY) / pdfH
                         val entryX = when {
                             latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction > 0 -> 0.03f
                             latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction < 0 -> (0.97f - newW).coerceAtLeast(0.02f)
-                            else -> (rx / pageW).coerceIn(0.02f, (0.98f - newW).coerceAtLeast(0.02f))
+                            else -> clampedRxPdf
                         }
                         val entryY = when {
                             latestAxis == CrossPageAxis.VERTICAL && pullNow.direction > 0 -> 0.04f
-                            latestAxis == CrossPageAxis.VERTICAL && pullNow.direction < 0 -> (0.95f - (measuredH / pageH)).coerceIn(0.04f, 0.88f)
-                            else -> (ry / pageH).coerceIn(0.02f, 0.90f)
+                            latestAxis == CrossPageAxis.VERTICAL && pullNow.direction < 0 -> (0.95f - (measuredH / pdfH)).coerceIn(0.04f, 0.88f)
+                            else -> clampedRyPdf
                         }
                         dragDx = 0f; dragDy = 0f; pinchScale = 1f; rotDelta = 0f; magneticPull = null
                         mover(targetPage, cur.copy(xNorm = entryX, yNorm = entryY, widthNorm = newW, fontSizeNorm = newFs, rotationDeg = finalRot))
                     } else {
-                        val nx = (rx / pageW).coerceIn(0f, (1f - newW).coerceAtLeast(0f))
-                        val ny = (ry / pageH).coerceIn(0f, 0.94f)
+                        val clampedRx = rx.coerceIn(0f, (expW - newWPx).coerceAtLeast(0f))
+                        val clampedRy = ry.coerceIn(0f, (expH - 28f).coerceAtLeast(0f))
+                        val nx = (clampedRx - originX) / pdfW
+                        val ny = (clampedRy - originY) / pdfH
                         dragDx = 0f; dragDy = 0f; pinchScale = 1f; rotDelta = 0f; magneticPull = null
                         latestOnUpdate(cur.copy(xNorm = nx, yNorm = ny, widthNorm = newW, fontSizeNorm = newFs, rotationDeg = finalRot))
                     }
@@ -1365,7 +1551,7 @@ private fun OverlayTextBox(
             .offset { IntOffset((centerX - outerW * 0.5f).roundToInt(), (centerY - outerH * 0.5f).roundToInt()) }
             .size(with(density) { outerW.toDp() }, with(density) { outerH.toDp() })
             .onGloballyPositioned { coords ->
-                if (selected) OverlayGestureState.selectedItemBoundsInRoot = coords.boundsInRoot()
+                if (selected) OverlayGestureState.updateSelectionBounds(item.id, coords.boundsInRoot())
             }
     ) {
         val bgColor = if (item.bgColorArgb != 0) Color(item.bgColorArgb) else Color.Transparent
@@ -1445,7 +1631,8 @@ private fun OverlayTextBox(
                 },
                 onDragEnd = {
                     val cur = latestItem
-                    val newW = ((cur.widthNorm * pageW + resizeDw) / pageW).coerceIn(0.14f, 0.94f)
+                    val maxWNorm = (maxBoxW / pdfW).coerceAtLeast(0.14f)
+                    val newW = ((cur.widthNorm * pdfW + resizeDw) / pdfW).coerceIn(0.14f, maxWNorm)
                     resizeDw = 0f
                     latestOnUpdate(cur.copy(widthNorm = newW))
                 },
@@ -1474,8 +1661,7 @@ private fun OverlayStudyTapeBox(
     pageIndex: Int,
     pageCount: Int,
     crossPageAxis: CrossPageAxis,
-    pageW: Float,
-    pageH: Float,
+    metrics: MarginCanvasMetrics,
     editMode: OverlayEditMode,
     selected: Boolean,
     isRevealed: Boolean,
@@ -1486,6 +1672,13 @@ private fun OverlayStudyTapeBox(
     onMoveToPage: ((targetPage: Int, movedItem: StudyTapeItem) -> Unit)?,
     onDelete: () -> Unit
 ) {
+    val expW = metrics.expW
+    val expH = metrics.expH
+    val pdfW = metrics.pdfW
+    val pdfH = metrics.pdfH
+    val originX = metrics.pdfOriginX
+    val originY = metrics.pdfOriginY
+
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val padPx = with(density) { HANDLE_PAD_DP.toPx() }
@@ -1507,28 +1700,59 @@ private fun OverlayStudyTapeBox(
     var magneticPull by remember(item.id) { mutableStateOf<MagneticEdgePull?>(null) }
     var wasSnapped by remember(item.id) { mutableStateOf(false) }
 
-    val liveW = ((item.widthNorm * pageW + resizeDw) * pinchScale).coerceIn(pageW * 0.05f, pageW * 0.98f)
-    val liveH = ((item.heightNorm * pageH + resizeDh) * pinchScale).coerceIn(pageH * 0.022f, pageH * 0.98f)
-    val rawX = item.xNorm * pageW + dragDx
-    val rawY = item.yNorm * pageH + dragDy
+    val isInteracting = dragDx != 0f || dragDy != 0f || resizeDw != 0f || resizeDh != 0f || pinchScale != 1f || rotDelta != 0f
+    val minTapeW = pdfW * 0.05f
+    val maxTapeW = expW * 0.98f
+    val minTapeH = pdfH * 0.022f
+    val maxTapeH = expH * 0.98f
+    val liveW = ((item.widthNorm * pdfW + resizeDw) * pinchScale).coerceIn(minTapeW, maxTapeW.coerceAtLeast(minTapeW))
+    val liveH = ((item.heightNorm * pdfH + resizeDh) * pinchScale).coerceIn(minTapeH, maxTapeH.coerceAtLeast(minTapeH))
+    val rawX = originX + item.xNorm * pdfW + dragDx
+    val rawY = originY + item.yNorm * pdfH + dragDy
 
     val canPrev = onMoveToPage != null && pageIndex > 0
     val canNext = onMoveToPage != null && pageIndex < pageCount - 1
 
-    val liveX = when {
+    // Pasif gösterimde dışarıda kalan bantları coerce etmeden kendi konumunda koru
+    val liveX = if (!isInteracting) {
+        rawX
+    } else when {
         crossPageAxis == CrossPageAxis.HORIZONTAL && canPrev && rawX < 0f -> (rawX * 0.24f).coerceAtLeast(-22f)
-        crossPageAxis == CrossPageAxis.HORIZONTAL && canNext && rawX + liveW > pageW ->
-            (pageW - liveW) + ((rawX + liveW - pageW) * 0.24f).coerceAtMost(22f)
-        else -> rawX.coerceIn(0f, (pageW - liveW).coerceAtLeast(0f))
+        crossPageAxis == CrossPageAxis.HORIZONTAL && canNext && rawX + liveW > expW ->
+            (expW - liveW) + ((rawX + liveW - expW) * 0.24f).coerceAtMost(22f)
+        else -> rawX.coerceIn(0f, (expW - liveW).coerceAtLeast(0f))
     }
-    val liveY = when {
+    val liveY = if (!isInteracting) {
+        rawY
+    } else when {
         crossPageAxis == CrossPageAxis.VERTICAL && canPrev && rawY < 0f -> (rawY * 0.24f).coerceAtLeast(-22f)
-        crossPageAxis == CrossPageAxis.VERTICAL && canNext && rawY + liveH > pageH ->
-            (pageH - liveH) + ((rawY + liveH - pageH) * 0.24f).coerceAtMost(22f)
-        else -> rawY.coerceIn(0f, (pageH - liveH).coerceAtLeast(0f))
+        crossPageAxis == CrossPageAxis.VERTICAL && canNext && rawY + liveH > expH ->
+            (expH - liveH) + ((rawY + liveH - expH) * 0.24f).coerceAtMost(22f)
+        else -> rawY.coerceIn(0f, (expH - liveH).coerceAtLeast(0f))
     }
     val liveRot = normalizeAngleDeg(item.rotationDeg + rotDelta)
     val latestLiveRot by rememberUpdatedState(liveRot)
+
+    val centerX = liveX + liveW * 0.5f
+    val centerY = liveY + liveH * 0.5f
+    val isVisibleInCanvas = isInteracting || isRotatedBoxVisibleInCanvas(
+        centerX = centerX,
+        centerY = centerY,
+        width = liveW,
+        height = liveH,
+        rotationDeg = liveRot,
+        canvasW = expW,
+        canvasH = expH
+    )
+
+    DisposableEffect(selected, item.id, isVisibleInCanvas) {
+        if (!isVisibleInCanvas && selected) {
+            OverlayGestureState.clearSelectionBounds(item.id)
+        }
+        onDispose { if (selected) OverlayGestureState.clearSelectionBounds(item.id) }
+    }
+
+    if (!isVisibleInCanvas) return
 
     val rad = Math.toRadians(liveRot.toDouble())
     val cosR = cos(rad).toFloat()
@@ -1537,8 +1761,6 @@ private fun OverlayStudyTapeBox(
     val rotBoundH = abs(liveW * sinR) + abs(liveH * cosR)
     val outerW = rotBoundW + padPx * 2f
     val outerH = rotBoundH + padPx * 2f
-    val centerX = liveX + liveW * 0.5f
-    val centerY = liveY + liveH * 0.5f
 
     val closedAlpha = item.opacity.coerceIn(0.35f, 1f)
     val tapeAlpha by animateFloatAsState(
@@ -1550,14 +1772,10 @@ private fun OverlayStudyTapeBox(
         label = "tapeAlpha"
     )
 
-    DisposableEffect(selected, item.id) {
-        onDispose { if (selected) OverlayGestureState.selectedItemBoundsInRoot = null }
-    }
-
     val editable = editMode == OverlayEditMode.EDIT_TAPE
     val bodyGestureMod = when {
         editable -> {
-            Modifier.pointerInput(item.id, pageW, pageH, pageIndex, pageCount) {
+            Modifier.pointerInput(item.id, expW, expH, pdfW, pdfH, originX, originY, pageIndex, pageCount) {
                 awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = false)
                     firstDown.consume()
@@ -1590,10 +1808,10 @@ private fun OverlayStudyTapeBox(
                                 dragDx += dParent.x; dragDy += dParent.y
 
                                 val cur = latestItem
-                                val cw = cur.widthNorm * pageW
-                                val chH = cur.heightNorm * pageH
-                                val rx = cur.xNorm * pageW + dragDx
-                                val ry = cur.yNorm * pageH + dragDy
+                                val cw = cur.widthNorm * pdfW
+                                val chH = cur.heightNorm * pdfH
+                                val rx = originX + cur.xNorm * pdfW + dragDx
+                                val ry = originY + cur.yNorm * pdfH + dragDy
 
                                 val pull = computeMagneticPull(
                                     axis = latestAxis,
@@ -1601,8 +1819,8 @@ private fun OverlayStudyTapeBox(
                                     rawY = ry,
                                     itemW = cw,
                                     itemH = chH,
-                                    pageW = pageW,
-                                    pageH = pageH,
+                                    pageW = expW,
+                                    pageH = expH,
                                     canPrev = latestOnMove != null && pageIndex > 0,
                                     canNext = latestOnMove != null && pageIndex < pageCount - 1,
                                     thresholdPx = magThresholdPx
@@ -1620,32 +1838,40 @@ private fun OverlayStudyTapeBox(
 
                     if (moved) {
                         val cur = latestItem
-                        val nw = (cur.widthNorm * pinchScale).coerceIn(0.05f, 0.98f)
-                        val nh = (cur.heightNorm * pinchScale).coerceIn(0.022f, 0.98f)
+                        val maxWNorm = (maxTapeW / pdfW).coerceAtLeast(0.05f)
+                        val maxHNorm = (maxTapeH / pdfH).coerceAtLeast(0.022f)
+                        val nw = (cur.widthNorm * pinchScale).coerceIn(0.05f, maxWNorm)
+                        val nh = (cur.heightNorm * pinchScale).coerceIn(0.022f, maxHNorm)
+                        val nwPx = nw * pdfW
+                        val nhPx = nh * pdfH
                         val finalRot = snapCardinalAngle(cur.rotationDeg + rotDelta).first
-                        val rx = cur.xNorm * pageW + dragDx
-                        val ry = cur.yNorm * pageH + dragDy
+                        val rx = originX + cur.xNorm * pdfW + dragDx
+                        val ry = originY + cur.yNorm * pdfH + dragDy
 
                         val pullNow = magneticPull
                         val mover = latestOnMove
                         if (pullNow != null && pullNow.progress >= MAGNETIC_RELEASE_THRESHOLD && mover != null) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             val targetPage = pageIndex + pullNow.direction
+                            val clampedRxPdf = (rx.coerceIn(0f, (expW - nwPx).coerceAtLeast(0f)) - originX) / pdfW
+                            val clampedRyPdf = (ry.coerceIn(0f, (expH - nhPx).coerceAtLeast(0f)) - originY) / pdfH
                             val entryX = when {
                                 latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction > 0 -> 0.03f
                                 latestAxis == CrossPageAxis.HORIZONTAL && pullNow.direction < 0 -> (0.97f - nw).coerceAtLeast(0.02f)
-                                else -> (rx / pageW).coerceIn(0.02f, (0.98f - nw).coerceAtLeast(0.02f))
+                                else -> clampedRxPdf
                             }
                             val entryY = when {
                                 latestAxis == CrossPageAxis.VERTICAL && pullNow.direction > 0 -> 0.03f
                                 latestAxis == CrossPageAxis.VERTICAL && pullNow.direction < 0 -> (0.97f - nh).coerceAtLeast(0.02f)
-                                else -> (ry / pageH).coerceIn(0.02f, (0.98f - nh).coerceAtLeast(0.02f))
+                                else -> clampedRyPdf
                             }
                             dragDx = 0f; dragDy = 0f; pinchScale = 1f; rotDelta = 0f; magneticPull = null
                             mover(targetPage, cur.copy(xNorm = entryX, yNorm = entryY, widthNorm = nw, heightNorm = nh, rotationDeg = finalRot))
                         } else {
-                            val nx = (rx / pageW).coerceIn(0f, (1f - nw).coerceAtLeast(0f))
-                            val ny = (ry / pageH).coerceIn(0f, (1f - nh).coerceAtLeast(0f))
+                            val clampedRx = rx.coerceIn(0f, (expW - nwPx).coerceAtLeast(0f))
+                            val clampedRy = ry.coerceIn(0f, (expH - nhPx).coerceAtLeast(0f))
+                            val nx = (clampedRx - originX) / pdfW
+                            val ny = (clampedRy - originY) / pdfH
                             dragDx = 0f; dragDy = 0f; pinchScale = 1f; rotDelta = 0f; magneticPull = null
                             latestOnUpdate(cur.copy(xNorm = nx, yNorm = ny, widthNorm = nw, heightNorm = nh, rotationDeg = finalRot))
                         }
@@ -1681,7 +1907,7 @@ private fun OverlayStudyTapeBox(
             .offset { IntOffset((centerX - outerW * 0.5f).roundToInt(), (centerY - outerH * 0.5f).roundToInt()) }
             .size(with(density) { outerW.toDp() }, with(density) { outerH.toDp() })
             .onGloballyPositioned { coords ->
-                if (selected) OverlayGestureState.selectedItemBoundsInRoot = coords.boundsInRoot()
+                if (selected) OverlayGestureState.updateSelectionBounds(item.id, coords.boundsInRoot())
             }
     ) {
         val tapeColor = Color(item.colorArgb)
@@ -1759,8 +1985,10 @@ private fun OverlayStudyTapeBox(
                 },
                 onDragEnd = {
                     val cur = latestItem
-                    val nw = ((cur.widthNorm * pageW + resizeDw) / pageW).coerceIn(0.05f, 0.98f)
-                    val nh = ((cur.heightNorm * pageH + resizeDh) / pageH).coerceIn(0.022f, 0.98f)
+                    val maxWNorm = (maxTapeW / pdfW).coerceAtLeast(0.05f)
+                    val maxHNorm = (maxTapeH / pdfH).coerceAtLeast(0.022f)
+                    val nw = ((cur.widthNorm * pdfW + resizeDw) / pdfW).coerceIn(0.05f, maxWNorm)
+                    val nh = ((cur.heightNorm * pdfH + resizeDh) / pdfH).coerceIn(0.022f, maxHNorm)
                     resizeDw = 0f; resizeDh = 0f
                     latestOnUpdate(cur.copy(widthNorm = nw, heightNorm = nh))
                 },
@@ -2112,6 +2340,7 @@ internal fun MiniHandleButton(
 fun ImageCropAndAdjustDialog(
     item: ImageNoteItem,
     pageAspectRatio: Float,
+    pageMargin: PageMarginConfig = PageMarginConfig.NONE,
     onDismiss: () -> Unit,
     onSave: (ImageNoteItem) -> Unit
 ) {
@@ -2304,8 +2533,9 @@ fun ImageCropAndAdjustDialog(
                             )
                             val nw = pw / safePageAspect
                             val nh = ph
-                            val (loX, hiX) = computeLooseImageAxisBounds(nw, 1f, minVisibleDpPx = 0.06f)
-                            val nx = (item.xNorm + (item.widthNorm - nw) * 0.5f).coerceIn(loX, hiX)
+                            val m = pageMargin.sanitized
+                            val (loExpX, hiExpX) = computeLooseImageAxisBounds(nw, m.scaleX, minVisibleDpPx = 0.06f)
+                            val nx = (item.xNorm + (item.widthNorm - nw) * 0.5f).coerceIn(loExpX - m.left, hiExpX - m.left)
                             val ny = item.yNorm + (item.heightNorm - nh) * 0.5f
                             onSave(
                                 item.copy(

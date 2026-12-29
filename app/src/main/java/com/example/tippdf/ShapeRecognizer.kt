@@ -32,7 +32,9 @@ object ShapeRecognizer {
     fun recognize(
         rawPoints: List<NormPoint>,
         pageAspectRatio: Float,
-        allowClosedShapes: Boolean
+        allowClosedShapes: Boolean,
+        xBounds: ClosedFloatingPointRange<Float> = 0f..1f,
+        yBounds: ClosedFloatingPointRange<Float> = 0f..1f
     ): RecognizedShape? {
         if (rawPoints.size < 4) return null
         val aspect = pageAspectRatio.coerceIn(0.35f, 3.0f)
@@ -42,7 +44,7 @@ object ShapeRecognizer {
         if (totalLen < 0.03f) return null
 
         // 1. Düz çizgi kontrolü (hem kalem hem fosforlu kalem için)
-        tryRecognizeLine(pts, totalLen, aspect)?.let { return it }
+        tryRecognizeLine(pts, totalLen, aspect, xBounds, yBounds)?.let { return it }
 
         if (!allowClosedShapes) return null
 
@@ -68,8 +70,8 @@ object ShapeRecognizer {
         val resampled = resamplePolyline(pts, 64)
         val candidates = ArrayList<Pair<Float, RecognizedShape>>()
 
-        tryRecognizeCircleOrEllipse(resampled, diag, aspect)?.let { candidates.add(it) }
-        tryRecognizePolygon(resampled, diag, aspect)?.let { candidates.add(it) }
+        tryRecognizeCircleOrEllipse(resampled, diag, aspect, xBounds, yBounds)?.let { candidates.add(it) }
+        tryRecognizePolygon(resampled, diag, aspect, xBounds, yBounds)?.let { candidates.add(it) }
 
         return candidates.minByOrNull { it.first }?.second
     }
@@ -77,7 +79,9 @@ object ShapeRecognizer {
     private fun tryRecognizeLine(
         pts: List<Vec2>,
         totalLen: Float,
-        aspect: Float
+        aspect: Float,
+        xBounds: ClosedFloatingPointRange<Float>,
+        yBounds: ClosedFloatingPointRange<Float>
     ): RecognizedShape? {
         val start = pts.first()
         val end = pts.last()
@@ -104,14 +108,16 @@ object ShapeRecognizer {
             finalEnd = Vec2(start.x, end.y)
         }
 
-        val linePts = sampleSegment(start, finalEnd, step = 0.018f).map { toNorm(it, aspect) }
+        val linePts = sampleSegment(start, finalEnd, step = 0.018f).map { toNorm(it, aspect, xBounds, yBounds) }
         return RecognizedShape(RecognizedShapeType.LINE, linePts)
     }
 
     private fun tryRecognizeCircleOrEllipse(
         pts: List<Vec2>,
         diag: Float,
-        aspect: Float
+        aspect: Float,
+        xBounds: ClosedFloatingPointRange<Float>,
+        yBounds: ClosedFloatingPointRange<Float>
     ): Pair<Float, RecognizedShape>? {
         var cx = 0f
         var cy = 0f
@@ -183,7 +189,7 @@ object ShapeRecognizer {
         val axisRatio = min(a, b) / max(a, b)
 
         if (axisRatio >= 0.80f && circleMeanErr <= 0.045f) {
-            val circlePts = buildEllipsePoints(ecX, ecY, meanR, meanR, 0f, aspect)
+            val circlePts = buildEllipsePoints(ecX, ecY, meanR, meanR, 0f, aspect, xBounds, yBounds)
             return (circleMeanErr * 0.92f) to RecognizedShape(RecognizedShapeType.CIRCLE, circlePts)
         }
 
@@ -200,7 +206,7 @@ object ShapeRecognizer {
         }
         val ellMeanErr = (ellDistSum / pts.size) / diag
         if (ellMeanErr <= 0.044f) {
-            val ellipsePts = buildEllipsePoints(ecX, ecY, a, b, theta.toFloat(), aspect)
+            val ellipsePts = buildEllipsePoints(ecX, ecY, a, b, theta.toFloat(), aspect, xBounds, yBounds)
             return ellMeanErr to RecognizedShape(RecognizedShapeType.ELLIPSE, ellipsePts)
         }
 
@@ -210,7 +216,9 @@ object ShapeRecognizer {
     private fun tryRecognizePolygon(
         pts: List<Vec2>,
         diag: Float,
-        aspect: Float
+        aspect: Float,
+        xBounds: ClosedFloatingPointRange<Float>,
+        yBounds: ClosedFloatingPointRange<Float>
     ): Pair<Float, RecognizedShape>? {
         var cx = 0f
         var cy = 0f
@@ -250,7 +258,7 @@ object ShapeRecognizer {
                 3 -> {
                     val err = meanDistanceToPolygon(pts, cleaned) / diag
                     if (err <= 0.052f && (bestResult == null || err < bestResult.first)) {
-                        val triPts = buildPolygonPoints(cleaned, aspect)
+                        val triPts = buildPolygonPoints(cleaned, aspect, xBounds, yBounds)
                         bestResult = (err * 0.96f) to RecognizedShape(RecognizedShapeType.TRIANGLE, triPts)
                     }
                 }
@@ -260,7 +268,7 @@ object ShapeRecognizer {
                     if (rectCorners != null) {
                         val err = meanDistanceToPolygon(pts, rectCorners) / diag
                         if (err <= 0.054f && (bestResult == null || err < bestResult.first)) {
-                            val rectPts = buildPolygonPoints(rectCorners, aspect)
+                            val rectPts = buildPolygonPoints(rectCorners, aspect, xBounds, yBounds)
                             bestResult = (err * 0.95f) to RecognizedShape(RecognizedShapeType.RECTANGLE, rectPts)
                         }
                     }
@@ -368,7 +376,9 @@ object ShapeRecognizer {
         rx: Float,
         ry: Float,
         theta: Float,
-        aspect: Float
+        aspect: Float,
+        xBounds: ClosedFloatingPointRange<Float>,
+        yBounds: ClosedFloatingPointRange<Float>
     ): List<NormPoint> {
         val steps = 72
         val cosT = cos(theta)
@@ -380,12 +390,17 @@ object ShapeRecognizer {
             val v = ry * sin(t)
             val wx = cx + u * cosT - v * sinT
             val wy = cy + u * sinT + v * cosT
-            out.add(toNorm(Vec2(wx, wy), aspect))
+            out.add(toNorm(Vec2(wx, wy), aspect, xBounds, yBounds))
         }
         return out
     }
 
-    private fun buildPolygonPoints(corners: List<Vec2>, aspect: Float): List<NormPoint> {
+    private fun buildPolygonPoints(
+        corners: List<Vec2>,
+        aspect: Float,
+        xBounds: ClosedFloatingPointRange<Float>,
+        yBounds: ClosedFloatingPointRange<Float>
+    ): List<NormPoint> {
         val out = ArrayList<NormPoint>()
         for (i in corners.indices) {
             val a = corners[i]
@@ -393,9 +408,9 @@ object ShapeRecognizer {
             val seg = sampleSegment(a, b, step = 0.02f)
             if (i > 0 && seg.isNotEmpty()) {
                 // Keskin köşe için köşeyi doğrudan koru
-                for (k in 1 until seg.size) out.add(toNorm(seg[k], aspect))
+                for (k in 1 until seg.size) out.add(toNorm(seg[k], aspect, xBounds, yBounds))
             } else {
-                seg.forEach { out.add(toNorm(it, aspect)) }
+                seg.forEach { out.add(toNorm(it, aspect, xBounds, yBounds)) }
             }
         }
         return out
@@ -517,8 +532,13 @@ object ShapeRecognizer {
         return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
     }
 
-    private fun toNorm(v: Vec2, aspect: Float): NormPoint = NormPoint(
-        x = (v.x / aspect).coerceIn(0f, 1f),
-        y = v.y.coerceIn(0f, 1f)
+    private fun toNorm(
+        v: Vec2,
+        aspect: Float,
+        xBounds: ClosedFloatingPointRange<Float>,
+        yBounds: ClosedFloatingPointRange<Float>
+    ): NormPoint = NormPoint(
+        x = (v.x / aspect).coerceIn(xBounds.start, xBounds.endInclusive),
+        y = v.y.coerceIn(yBounds.start, yBounds.endInclusive)
     )
 }

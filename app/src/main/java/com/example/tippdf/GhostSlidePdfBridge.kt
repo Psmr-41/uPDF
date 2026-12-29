@@ -545,6 +545,8 @@ object GhostSlidePdfTransferEngine {
         includePaperTemplate: Boolean = true,
         includeReferenceImages: Boolean = false,
         appendOutOfBoundsToEnd: Boolean = false,
+        existingPageMargins: DocumentPageMargins? = null,
+        includePageMargins: Boolean = true,
         onProgress: (done: Int, total: Int) -> Unit
     ): ToolResult = withContext(Dispatchers.IO) {
         val cardById = notebookContent.slideCards.associateBy { it.id }
@@ -568,6 +570,12 @@ object GhostSlidePdfTransferEngine {
 
         val loadedExisting = if (includeExistingPdfAnnotations) {
             existingAnnotations ?: AnnotationStore.load(context, targetInfo.uri.toString())
+        } else {
+            null
+        }
+        val activeMargins = if (includeExistingPdfAnnotations && includePageMargins) {
+            (existingPageMargins ?: PageMarginStore.load(context, targetInfo.uri.toString()))
+                .takeIf { it.hasAnyExpansion() }
         } else {
             null
         }
@@ -597,57 +605,113 @@ object GhostSlidePdfTransferEngine {
                         onProgress(completedSteps, totalSteps)
 
                         var currentPageWidthPt = 595
+                        val pageMargin = activeMargins?.effectiveMarginForPage(pageIdx) ?: PageMarginConfig.NONE
                         renderer.openPage(pageIdx).use { srcPage ->
                             val ptW = srcPage.width.coerceAtLeast(1)
                             val ptH = srcPage.height.coerceAtLeast(1)
-                            currentPageWidthPt = ptW
-                            lastPdfPageWidthPt = ptW
+                            val geom = PageMarginTransform.computeExportGeometry(
+                                pdfWidthPt = ptW,
+                                pdfHeightPt = ptH,
+                                margin = pageMargin
+                            )
+                            currentPageWidthPt = geom.expPtW
+                            lastPdfPageWidthPt = geom.expPtW
 
-                            val scale = (1800f / max(ptW, ptH).toFloat()).coerceIn(1f, 2.6f)
-                            val bmpW = (ptW * scale).roundToInt().coerceAtLeast(1)
-                            val bmpH = (ptH * scale).roundToInt().coerceAtLeast(1)
+                            if (geom.hasExpansion) {
+                                val pdfBmp = Bitmap.createBitmap(geom.pdfBmpW, geom.pdfBmpH, Bitmap.Config.ARGB_8888)
+                                try {
+                                    pdfBmp.eraseColor(AndroidColor.WHITE)
+                                    srcPage.render(pdfBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-                            val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                            try {
-                                bmp.eraseColor(AndroidColor.WHITE)
-                                srcPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    val expBmp = Bitmap.createBitmap(geom.expBmpW, geom.expBmpH, Bitmap.Config.ARGB_8888)
+                                    try {
+                                        val expCanvas = AndroidCanvas(expBmp)
+                                        drawAndroidMarginPaperPattern(expCanvas, geom, pageMargin)
+                                        imgPaint.alpha = 255
+                                        expCanvas.drawBitmap(
+                                            pdfBmp,
+                                            null,
+                                            RectF(
+                                                geom.pdfOriginX,
+                                                geom.pdfOriginY,
+                                                geom.pdfOriginX + geom.pdfBmpW.toFloat(),
+                                                geom.pdfOriginY + geom.pdfBmpH.toFloat()
+                                            ),
+                                            imgPaint
+                                        )
+                                        drawAndroidMarginPdfBoundaryDivider(expCanvas, geom, pageMargin)
 
-                                if (loadedExisting != null) {
-                                    val canvas = AndroidCanvas(bmp)
-                                    val w = bmpW.toFloat()
-                                    val h = bmpH.toFloat()
-                                    layerOrder.forEach { layer ->
-                                        when (layer) {
-                                            ContentLayer.IMAGE -> {
-                                                loadedExisting.imageNotesByPage[pageIdx].orEmpty().forEach { img ->
-                                                    drawAndroidImageNote(canvas, img, w, h, imgPaint)
-                                                }
-                                            }
-                                            ContentLayer.INK -> {
-                                                val pageStrokes = loadedExisting.strokesByPage[pageIdx].orEmpty()
-                                                pageStrokes.filter { it.tool == StrokeToolType.HIGHLIGHTER }
-                                                    .forEach { drawAndroidStroke(canvas, it, w, h, isDarkPaper = false) }
-                                                pageStrokes.filter { it.tool == StrokeToolType.PEN }
-                                                    .forEach { drawAndroidStroke(canvas, it, w, h, isDarkPaper = false) }
-                                            }
-                                            ContentLayer.TEXT -> {
-                                                loadedExisting.textNotesByPage[pageIdx].orEmpty().forEach { note ->
-                                                    drawAndroidTextNote(context, canvas, note, w, h)
-                                                }
-                                            }
+                                        if (loadedExisting != null) {
+                                            expCanvas.save()
+                                            expCanvas.translate(geom.pdfOriginX, geom.pdfOriginY)
+                                            drawAndroidPageAnnotations(
+                                                context = context,
+                                                canvas = expCanvas,
+                                                annotations = loadedExisting,
+                                                pageIdx = pageIdx,
+                                                pdfW = geom.pdfBmpW.toFloat(),
+                                                pdfH = geom.pdfBmpH.toFloat(),
+                                                layerOrder = layerOrder,
+                                                includeStudyTapes = false,
+                                                imgPaint = imgPaint
+                                            )
+                                            expCanvas.restore()
                                         }
-                                    }
-                                }
 
-                                writtenPageNum++
-                                val pageInfo = PdfDocument.PageInfo.Builder(ptW, ptH, writtenPageNum).create()
-                                val outPage = outDoc.startPage(pageInfo)
-                                outPage.canvas.drawColor(AndroidColor.WHITE)
-                                imgPaint.alpha = 255
-                                outPage.canvas.drawBitmap(bmp, null, RectF(0f, 0f, ptW.toFloat(), ptH.toFloat()), imgPaint)
-                                outDoc.finishPage(outPage)
-                            } finally {
-                                bmp.recycle()
+                                        writtenPageNum++
+                                        val pageInfo = PdfDocument.PageInfo.Builder(
+                                            geom.expPtW,
+                                            geom.expPtH,
+                                            writtenPageNum
+                                        ).create()
+                                        val outPage = outDoc.startPage(pageInfo)
+                                        val bgArgb = resolveMarginPalette(DarkMode.LIGHT, pageMargin.paperTone).bgArgb
+                                        outPage.canvas.drawColor(bgArgb)
+                                        imgPaint.alpha = 255
+                                        outPage.canvas.drawBitmap(
+                                            expBmp,
+                                            null,
+                                            RectF(0f, 0f, geom.expPtW.toFloat(), geom.expPtH.toFloat()),
+                                            imgPaint
+                                        )
+                                        outDoc.finishPage(outPage)
+                                    } finally {
+                                        expBmp.recycle()
+                                    }
+                                } finally {
+                                    pdfBmp.recycle()
+                                }
+                            } else {
+                                val bmp = Bitmap.createBitmap(geom.pdfBmpW, geom.pdfBmpH, Bitmap.Config.ARGB_8888)
+                                try {
+                                    bmp.eraseColor(AndroidColor.WHITE)
+                                    srcPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+                                    if (loadedExisting != null) {
+                                        val canvas = AndroidCanvas(bmp)
+                                        drawAndroidPageAnnotations(
+                                            context = context,
+                                            canvas = canvas,
+                                            annotations = loadedExisting,
+                                            pageIdx = pageIdx,
+                                            pdfW = geom.pdfBmpW.toFloat(),
+                                            pdfH = geom.pdfBmpH.toFloat(),
+                                            layerOrder = layerOrder,
+                                            includeStudyTapes = false,
+                                            imgPaint = imgPaint
+                                        )
+                                    }
+
+                                    writtenPageNum++
+                                    val pageInfo = PdfDocument.PageInfo.Builder(ptW, ptH, writtenPageNum).create()
+                                    val outPage = outDoc.startPage(pageInfo)
+                                    outPage.canvas.drawColor(AndroidColor.WHITE)
+                                    imgPaint.alpha = 255
+                                    outPage.canvas.drawBitmap(bmp, null, RectF(0f, 0f, ptW.toFloat(), ptH.toFloat()), imgPaint)
+                                    outDoc.finishPage(outPage)
+                                } finally {
+                                    bmp.recycle()
+                                }
                             }
                         }
                         completedSteps++

@@ -96,6 +96,8 @@ fun DrawingToolbar(
     onAddSlideCard: (() -> Unit)? = null,
     onOpenGhostSheet: (() -> Unit)? = null,
     hasGhostSheetOnCurrentPage: Boolean = false,
+    onOpenPageMargins: (() -> Unit)? = null,
+    hasMarginOnCurrentPage: Boolean = false,
     onCollapse: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -211,6 +213,38 @@ fun DrawingToolbar(
                                         fontWeight = if (hasGhostSheetOnCurrentPage) FontWeight.Bold else FontWeight.Medium
                                     )
                                     if (hasGhostSheetOnCurrentPage) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(0xFF40C4FF))
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (onOpenPageMargins != null) {
+                            Surface(
+                                color = if (hasMarginOnCurrentPage) Color(0x3340C4FF) else Color.White.copy(alpha = 0.08f),
+                                border = if (hasMarginOnCurrentPage) BorderStroke(1.dp, Color(0x8840C4FF)) else null,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(onClick = onOpenPageMargins)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        text = "⬚ Kenar",
+                                        color = if (hasMarginOnCurrentPage) Color(0xFFE3F2FD) else Color(0xFFDADAE4),
+                                        fontSize = 12.sp,
+                                        fontWeight = if (hasMarginOnCurrentPage) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                    if (hasMarginOnCurrentPage) {
                                         Box(
                                             modifier = Modifier
                                                 .size(7.dp)
@@ -789,6 +823,8 @@ fun ExportAnnotatedPdfDialog(
     annotations: DocumentAnnotations,
     layerOrder: List<ContentLayer>,
     ghostSheets: DocumentGhostSheets? = null,
+    pageMargins: DocumentPageMargins? = null,
+    pageCount: Int = 0,
     onDismiss: () -> Unit,
     onOpenExportedPdf: (Uri, String) -> Unit
 ) {
@@ -804,7 +840,14 @@ fun ExportAnnotatedPdfDialog(
     val ghostSheetCount = remember(ghostSheets) {
         ghostSheets?.populatedPageIndicesSorted()?.size ?: 0
     }
+    val hasActiveMargins = remember(pageMargins) {
+        pageMargins?.hasAnyExpansion() == true
+    }
+    val expandedPageCount = remember(pageMargins, pageCount) {
+        if (pageMargins != null && pageCount > 0) pageMargins.expandedPageCount(pageCount) else 0
+    }
     var includeTapes by remember { mutableStateOf(false) }
+    var includePageMargins by remember(hasActiveMargins) { mutableStateOf(hasActiveMargins) }
     var ghostExportMode by remember(hasGhostSheets) {
         mutableStateOf(
             if (hasGhostSheets) GhostSheetExportMode.APPEND_AFTER_PAGE else GhostSheetExportMode.NONE
@@ -849,6 +892,36 @@ fun ExportAnnotatedPdfDialog(
                         color = Color(0xFFB4B4BE),
                         fontSize = 13.sp
                     )
+                    if (hasActiveMargins && ghostExportMode != GhostSheetExportMode.ONLY_GHOST_SHEETS) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isExporting) { includePageMargins = !includePageMargins },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                val titleLabel = if (expandedPageCount > 0) {
+                                    "Kenar boşluklarını dahil et ($expandedPageCount sayfa)"
+                                } else {
+                                    "Kenar boşluklarını dahil et"
+                                }
+                                Text(titleLabel, color = Color.White, fontSize = 13.sp)
+                                Text(
+                                    text = "Kapatırsan orijinal PDF boyutunda yalnızca slayt içi notlar çıkar",
+                                    color = Color(0xFF9E9EA8),
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Switch(
+                                checked = includePageMargins,
+                                enabled = !isExporting,
+                                onCheckedChange = { includePageMargins = it }
+                            )
+                        }
+                    }
+
                     if (hasTapes && ghostExportMode != GhostSheetExportMode.ONLY_GHOST_SHEETS) {
                         Spacer(modifier = Modifier.height(12.dp))
                         Row(
@@ -991,7 +1064,9 @@ fun ExportAnnotatedPdfDialog(
                                     includeStudyTapes = includeTapes,
                                     ghostSheets = ghostSheets,
                                     ghostSheetExportMode = ghostExportMode,
-                                    includeGhostPdfReference = includeGhostPdfReference
+                                    includeGhostPdfReference = includeGhostPdfReference,
+                                    pageMargins = pageMargins,
+                                    includePageMargins = includePageMargins
                                 ) { done, total ->
                                     progressRatio = if (total > 0) done.toFloat() / total else 0f
                                 }
