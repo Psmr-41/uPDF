@@ -41,12 +41,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -1751,7 +1753,7 @@ private fun PdfThumbnailBox(thumbPath: String?, modifier: Modifier = Modifier) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun PdfReaderScreen(
     uriString: String,
@@ -1784,6 +1786,7 @@ private fun PdfReaderScreen(
 
     val annotationState = rememberPdfAnnotationState(uriString)
     val ghostSheetState = rememberPdfGhostSheetState(uriString)
+    val bookmarkState = rememberPageBookmarkState(uriString)
     val stylusTracker = remember { StylusTracker() }
     val pageLocator = remember { ViewportPageLocator() }
 
@@ -1834,6 +1837,8 @@ private fun PdfReaderScreen(
     var pendingNotebookMatch by remember { mutableStateOf<Pair<InfiniteNotebookMeta, InfiniteNotebookContent>?>(null) }
     var activeGhostSheetPage by rememberSaveable(uriString) { mutableStateOf<Int?>(null) }
     var isToolbarCollapsed by remember(uriString) { mutableStateOf(false) }
+    var editingBookmarkPage by remember(uriString) { mutableStateOf<Int?>(null) }
+    var quickBookmarkPromptPage by remember(uriString) { mutableStateOf<Int?>(null) }
 
     val jumpRequests = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
     val scrollRequests = remember { MutableSharedFlow<Float>(extraBufferCapacity = 8) }
@@ -1929,6 +1934,24 @@ private fun PdfReaderScreen(
         }
     }
 
+    LaunchedEffect(quickBookmarkPromptPage) {
+        if (quickBookmarkPromptPage != null) {
+            delay(2500L)
+            quickBookmarkPromptPage = null
+        }
+    }
+    LaunchedEffect(
+        currentPageIndex,
+        activeTool,
+        showPageGrid,
+        activeGhostSheetPage,
+        showSettingsSheet,
+        showOverflowMenu,
+        editingBookmarkPage
+    ) {
+        quickBookmarkPromptPage = null
+    }
+
     ReaderWindowEffects(
         immersive = controller != null &&
                 viewerSettings.immersiveMode &&
@@ -1942,6 +1965,7 @@ private fun PdfReaderScreen(
                 !showSourceNotebookPicker &&
                 pendingNotebookMatch == null &&
                 activeGhostSheetPage == null &&
+                editingBookmarkPage == null &&
                 cropEditRequest == null &&
                 textEditorRequest == null &&
                 editingColorSlot == null &&
@@ -1981,6 +2005,33 @@ private fun PdfReaderScreen(
         offsetY = rawY.coerceIn(-vpH * (newScale - 1f), 0f)
     }
 
+    fun toggleCurrentPageBookmark() {
+        if (controller == null || controller.pageCount <= 0) return
+        val created = bookmarkState.toggleBookmark(currentPageIndex)
+        quickBookmarkPromptPage = if (created != null) currentPageIndex else null
+    }
+
+    fun jumpToAdjacentBookmark(forward: Boolean) {
+        if (controller == null || controller.pageCount <= 0) return
+        val target = if (forward) {
+            bookmarkState.nextBookmarkedPage(currentPageIndex)
+        } else {
+            bookmarkState.prevBookmarkedPage(currentPageIndex)
+        }
+        if (target != null && target in 0 until controller.pageCount) {
+            quickBookmarkPromptPage = null
+            resetZoom()
+            jumpRequests.tryEmit(target)
+        } else {
+            val msg = when {
+                bookmarkState.count == 0 -> "Bu belgede yer imi yok"
+                forward -> "Sonraki yer imi yok"
+                else -> "Önceki yer imi yok"
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     val currentKeyHandler by rememberUpdatedState(newValue = { event: KeyEvent ->
         val hasBlockingDialog = showGoToPageDialog ||
                 showClearPageDialog ||
@@ -1989,6 +2040,7 @@ private fun PdfReaderScreen(
                 showSourceNotebookPicker ||
                 pendingNotebookMatch != null ||
                 activeGhostSheetPage != null ||
+                editingBookmarkPage != null ||
                 cropEditRequest != null ||
                 textEditorRequest != null ||
                 editingColorSlot != null ||
@@ -2007,8 +2059,21 @@ private fun PdfReaderScreen(
         } else if (controller == null || controller.pageCount <= 0) {
             false
         } else {
-            val vpH = pageLocator.viewerHeightPx.coerceAtLeast(480f)
-            dispatchDocumentShortcutKey(
+            val bookmarkShortcutHandled = dispatchBookmarkShortcutKey(
+                event = event,
+                onToggleBookmark = { toggleCurrentPageBookmark() },
+                onEditBookmark = {
+                    quickBookmarkPromptPage = null
+                    editingBookmarkPage = currentPageIndex
+                },
+                onPrevBookmark = { jumpToAdjacentBookmark(forward = false) },
+                onNextBookmark = { jumpToAdjacentBookmark(forward = true) }
+            )
+            if (bookmarkShortcutHandled) {
+                true
+            } else {
+                val vpH = pageLocator.viewerHeightPx.coerceAtLeast(480f)
+                dispatchDocumentShortcutKey(
                 event = event,
                 onUndo = { if (annotationState.canUndo) annotationState.undo() },
                 onRedo = { if (annotationState.canRedo) annotationState.redo() },
@@ -2126,6 +2191,7 @@ private fun PdfReaderScreen(
                     }
                 }
             )
+            }
         }
     })
 
@@ -2142,6 +2208,7 @@ private fun PdfReaderScreen(
     }
 
     val safeToggleControls: () -> Unit = {
+        quickBookmarkPromptPage = null
         if (System.currentTimeMillis() - lastTapeToggleMs > 350L) onToggleControls()
     }
 
@@ -2413,11 +2480,24 @@ private fun PdfReaderScreen(
             exit = slideOutVertically { -it } + fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
+            val currentBookmark = if (controller != null && controller.pageCount > 0) {
+                bookmarkState.get(currentPageIndex)
+            } else null
+
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xEB1C1C1E), titleContentColor = Color.White, actionIconContentColor = Color.White),
                 navigationIcon = {
                     if (isCompactWidth) {
-                        IconButton(onClick = onClose) { Text("←", color = Color.White, fontSize = 20.sp) }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .padding(start = 2.dp)
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onClose)
+                        ) {
+                            Text("←", color = Color.White, fontSize = 20.sp)
+                        }
                     } else {
                         TextButton(onClick = onClose) { Text("←", color = Color.White, fontSize = 20.sp) }
                     }
@@ -2431,7 +2511,28 @@ private fun PdfReaderScreen(
                             } else {
                                 "Sayfa ${currentPageIndex + 1} / ${controller.pageCount}"
                             }
-                            Text(pageSubtitle, fontSize = 11.sp, color = Color(0xFFB4B4BE), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(pageSubtitle, fontSize = 11.sp, color = Color(0xFFB4B4BE), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (currentBookmark != null && currentBookmark.normalizedLabel.isNotEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(currentBookmark.color.argb))
+                                    )
+                                    Text(
+                                        text = currentBookmark.normalizedLabel,
+                                        fontSize = 11.sp,
+                                        color = Color(currentBookmark.color.argb),
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 },
@@ -2439,27 +2540,67 @@ private fun PdfReaderScreen(
                     if (isCompactWidth) {
                         if (controller != null && controller.pageCount > 0) {
                             if (scale > 1.05f) {
-                                TextButton(
-                                    onClick = { resetZoom() },
-                                    contentPadding = PaddingValues(horizontal = 6.dp),
-                                    modifier = Modifier.defaultMinSize(minWidth = 40.dp)
+                                Surface(
+                                    color = Color.White.copy(alpha = 0.12f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .padding(end = 2.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { resetZoom() }
                                 ) {
-                                    Text("%100", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        text = "%100",
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp)
+                                    )
                                 }
                             }
                             TextButton(
                                 onClick = { onSetShowControls(false); activeToolName = DrawingTool.PEN.name },
-                                contentPadding = PaddingValues(horizontal = 8.dp),
-                                modifier = Modifier.defaultMinSize(minWidth = 44.dp)
+                                contentPadding = PaddingValues(horizontal = 6.dp),
+                                modifier = Modifier.defaultMinSize(minWidth = 38.dp)
                             ) {
-                                Text("✎ Çiz", fontWeight = FontWeight.SemiBold)
+                                Text("✎ Çiz", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             }
-                            IconButton(onClick = { showPageGrid = true }) {
-                                Text("⊞", color = Color.White, fontSize = 18.sp)
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .combinedClickable(
+                                        onClick = { toggleCurrentPageBookmark() },
+                                        onLongClick = {
+                                            quickBookmarkPromptPage = null
+                                            editingBookmarkPage = currentPageIndex
+                                        }
+                                    )
+                            ) {
+                                BookmarkRibbonIcon(
+                                    filled = currentBookmark != null,
+                                    color = if (currentBookmark != null) Color(currentBookmark.color.argb) else Color.White,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .clickable { showPageGrid = true }
+                            ) {
+                                Text("⊞", color = Color.White, fontSize = 17.sp)
                             }
                             Box {
-                                IconButton(onClick = { showOverflowMenu = true }) {
-                                    Text("⋮", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .clickable { showOverflowMenu = true }
+                                ) {
+                                    Text("⋮", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                                 }
                                 DropdownMenu(
                                     expanded = showOverflowMenu,
@@ -2521,6 +2662,45 @@ private fun PdfReaderScreen(
                                         text = {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                BookmarkRibbonIcon(
+                                                    filled = currentBookmark != null,
+                                                    color = if (currentBookmark != null) Color(currentBookmark.color.argb) else Color.White,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text(
+                                                    text = if (currentBookmark != null) "Yer İmi Etiketi Düzenle (S.${currentPageIndex + 1})" else "Etiketli Yer İmi Ekle (S.${currentPageIndex + 1})",
+                                                    color = Color.White
+                                                )
+                                            }
+                                        },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            quickBookmarkPromptPage = null
+                                            editingBookmarkPage = currentPageIndex
+                                        }
+                                    )
+                                    if (bookmarkState.count > 0) {
+                                        DropdownMenuItem(
+                                            text = { Text("‹ Önceki Yer İmi", color = Color.White) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                jumpToAdjacentBookmark(forward = false)
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("› Sonraki Yer İmi", color = Color.White) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                jumpToAdjacentBookmark(forward = true)
+                                            }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
                                                 Text("👻 Hayalet Yaprak (S.${currentPageIndex + 1})", color = Color.White)
@@ -2572,6 +2752,25 @@ private fun PdfReaderScreen(
                         if (controller != null && controller.pageCount > 0) {
                             TextButton(onClick = { onSetShowControls(false); activeToolName = DrawingTool.PEN.name }, contentPadding = PaddingValues(horizontal = 8.dp)) {
                                 Text("✎ Çiz", fontWeight = FontWeight.SemiBold)
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .combinedClickable(
+                                        onClick = { toggleCurrentPageBookmark() },
+                                        onLongClick = {
+                                            quickBookmarkPromptPage = null
+                                            editingBookmarkPage = currentPageIndex
+                                        }
+                                    )
+                            ) {
+                                BookmarkRibbonIcon(
+                                    filled = currentBookmark != null,
+                                    color = if (currentBookmark != null) Color(currentBookmark.color.argb) else Color.White,
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                             TextButton(onClick = { showPageGrid = true }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("⊞", fontSize = 18.sp) }
                             TextButton(onClick = { resetZoom(); onToggleViewMode() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(viewMode.label) }
@@ -2830,6 +3029,31 @@ private fun PdfReaderScreen(
             }
         }
 
+        // Hızlı yer imi eklendikten sonra ~2.5 sn'lik "Etiket Ekle" mini hapı
+        val promptPage = quickBookmarkPromptPage
+        val promptBookmark = promptPage?.let { bookmarkState.get(it) }
+        AnimatedVisibility(
+            visible = promptPage != null && promptBookmark != null && !showPageGrid && activeGhostSheetPage == null,
+            enter = slideInVertically(tween(180)) { -it / 2 } + fadeIn(tween(160)),
+            exit = slideOutVertically(tween(160)) { -it / 2 } + fadeOut(tween(140)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = if (isTopBarVisible) 66.dp else 14.dp)
+        ) {
+            if (promptPage != null && promptBookmark != null) {
+                BookmarkQuickAddedBanner(
+                    pageIndex = promptPage,
+                    bookmark = promptBookmark,
+                    onEditClick = {
+                        quickBookmarkPromptPage = null
+                        editingBookmarkPage = promptPage
+                    },
+                    onDismiss = { quickBookmarkPromptPage = null }
+                )
+            }
+        }
+
         // Çoklu sayfa görünümü
         AnimatedVisibility(
             visible = showPageGrid && controller != null && controller.pageCount > 0,
@@ -2842,13 +3066,32 @@ private fun PdfReaderScreen(
                     controller = controller,
                     annotationState = annotationState,
                     ghostSheetState = ghostSheetState,
+                    bookmarkState = bookmarkState,
                     currentPageIndex = currentPageIndex,
                     highlightedPages = activeGroupPages.toSet(),
                     darkMode = darkMode,
                     onSelectPage = { target -> showPageGrid = false; resetZoom(); jumpRequests.tryEmit(target) },
+                    onEditBookmark = { targetPage -> editingBookmarkPage = targetPage },
                     onClose = { showPageGrid = false }
                 )
             }
+        }
+
+        val bmEditPage = editingBookmarkPage
+        if (bmEditPage != null && controller != null && bmEditPage in 0 until controller.pageCount) {
+            BookmarkEditDialog(
+                pageIndex = bmEditPage,
+                existing = bookmarkState.get(bmEditPage),
+                onDismiss = { editingBookmarkPage = null },
+                onSave = { lbl, col ->
+                    bookmarkState.upsertBookmark(bmEditPage, lbl, col)
+                    editingBookmarkPage = null
+                },
+                onRemove = {
+                    bookmarkState.removeBookmark(bmEditPage)
+                    editingBookmarkPage = null
+                }
+            )
         }
 
         if (showGoToPageDialog && controller != null && controller.pageCount > 0) {
@@ -3046,16 +3289,56 @@ private fun PageGridOverlay(
     controller: PdfController,
     annotationState: PdfAnnotationState,
     ghostSheetState: PdfGhostSheetState,
+    bookmarkState: PageBookmarkState,
     currentPageIndex: Int,
     highlightedPages: Set<Int> = setOf(currentPageIndex),
     darkMode: DarkMode,
     onSelectPage: (Int) -> Unit,
+    onEditBookmark: (Int) -> Unit,
     onClose: () -> Unit
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color(0xFF121216))) {
         val defaultCols = if (maxWidth >= 700.dp) 4 else 3
         var columnCount by rememberSaveable { mutableIntStateOf(defaultCols) }
-        val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = currentPageIndex.coerceIn(0, controller.pageCount - 1))
+        var activeFilterName by rememberSaveable { mutableStateOf(PageGridFilter.ALL.name) }
+        var selectedBookmarkLabel by rememberSaveable { mutableStateOf<String?>(null) }
+
+        val activeFilter = PageGridFilter.entries.firstOrNull { it.name == activeFilterName } ?: PageGridFilter.ALL
+        val bookmarkSnapshot = bookmarkState.snapshot()
+        val distinctLabels = bookmarkSnapshot.distinctLabelsWithCounts()
+
+        val annotatedPages = HashSet<Int>().apply {
+            for (i in 0 until controller.pageCount) {
+                if (annotationState.hasStrokes(i)) add(i)
+            }
+        }
+        val ghostSheetPages = HashSet<Int>().apply {
+            for (i in 0 until controller.pageCount) {
+                if (ghostSheetState.hasSheetContent(i)) add(i)
+            }
+        }
+
+        LaunchedEffect(activeFilter, distinctLabels) {
+            if (activeFilter != PageGridFilter.BOOKMARKED) {
+                selectedBookmarkLabel = null
+            } else if (selectedBookmarkLabel != null && distinctLabels.none { it.first.equals(selectedBookmarkLabel, ignoreCase = true) }) {
+                selectedBookmarkLabel = null
+            }
+        }
+
+        val filteredPages = filterGridPages(
+            pageCount = controller.pageCount,
+            filter = activeFilter,
+            bookmarks = bookmarkSnapshot,
+            annotatedPages = annotatedPages,
+            ghostSheetPages = ghostSheetPages,
+            selectedBookmarkLabel = selectedBookmarkLabel
+        )
+
+        val initialGridIndex = filteredPages.indexOf(currentPageIndex).let { idx ->
+            if (idx >= 0) idx else 0
+        }
+        val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = initialGridIndex)
 
         val thumbColorFilter = remember(darkMode) {
             if (darkMode != DarkMode.LIGHT) {
@@ -3081,14 +3364,21 @@ private fun PageGridOverlay(
                     title = {
                         Column {
                             Text("Çoklu Sayfa Görünümü", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                            val gridSubtitle = if (highlightedPages.size > 1) {
+                            val gridSubtitle = if (activeFilter != PageGridFilter.ALL) {
+                                val filterDesc = if (selectedBookmarkLabel != null) {
+                                    "${activeFilter.label}: $selectedBookmarkLabel"
+                                } else {
+                                    activeFilter.label
+                                }
+                                "${filteredPages.size} / ${controller.pageCount} sayfa • $filterDesc"
+                            } else if (highlightedPages.size > 1) {
                                 val lo = highlightedPages.min() + 1
                                 val hi = highlightedPages.max() + 1
                                 "${controller.pageCount} sayfa • Şu an $lo–$hi. sayfalardasın"
                             } else {
                                 "${controller.pageCount} sayfa • Şu an ${currentPageIndex + 1}. sayfadasın"
                             }
-                            Text(gridSubtitle, fontSize = 11.sp, color = Color(0xFF9E9EA8))
+                            Text(gridSubtitle, fontSize = 11.sp, color = Color(0xFF9E9EA8), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     },
                     actions = {
@@ -3107,24 +3397,183 @@ private fun PageGridOverlay(
                 )
             }
         ) { innerPadding ->
-            LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Fixed(columnCount),
-                contentPadding = PaddingValues(14.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxSize().padding(innerPadding)
-            ) {
-                items(controller.pageCount) { pageIndex ->
-                    PageGridThumbnailCell(
-                        controller = controller,
-                        pageIndex = pageIndex,
-                        isCurrent = pageIndex in highlightedPages,
-                        hasNotes = annotationState.hasStrokes(pageIndex),
-                        hasGhostSheet = ghostSheetState.hasSheetContent(pageIndex),
-                        colorFilter = thumbColorFilter
+            Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                // Kompakt filtre çipleri satırı
+                Surface(
+                    color = Color(0xFF16171C),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        onSelectPage(pageIndex)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                        ) {
+                            val filterCounts = mapOf(
+                                PageGridFilter.ALL to controller.pageCount,
+                                PageGridFilter.BOOKMARKED to bookmarkSnapshot.count,
+                                PageGridFilter.ANNOTATED to annotatedPages.size,
+                                PageGridFilter.GHOST_SHEET to ghostSheetPages.size
+                            )
+                            PageGridFilter.entries.forEach { filterOption ->
+                                val isSelected = activeFilter == filterOption
+                                val itemCount = filterCounts[filterOption] ?: 0
+                                val accentColor = when (filterOption) {
+                                    PageGridFilter.BOOKMARKED -> Color(0xFFFFB300)
+                                    PageGridFilter.ANNOTATED -> Color(0xFFFFCA28)
+                                    PageGridFilter.GHOST_SHEET -> Color(0xFF40C4FF)
+                                    PageGridFilter.ALL -> MaterialTheme.colorScheme.primary
+                                }
+                                Surface(
+                                    color = if (isSelected) accentColor.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.07f),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSelected) accentColor else Color.White.copy(alpha = 0.12f)
+                                    ),
+                                    shape = RoundedCornerShape(18.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .clickable {
+                                            activeFilterName = filterOption.name
+                                            if (filterOption != PageGridFilter.BOOKMARKED) {
+                                                selectedBookmarkLabel = null
+                                            }
+                                        }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                    ) {
+                                        if (filterOption == PageGridFilter.BOOKMARKED) {
+                                            BookmarkRibbonIcon(
+                                                filled = true,
+                                                color = if (isSelected) accentColor else Color(0xFFB4B4BE),
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = "${filterOption.label} ($itemCount)",
+                                            color = if (isSelected) accentColor else Color(0xFFE0E0E8),
+                                            fontSize = 12.sp,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (activeFilter == PageGridFilter.BOOKMARKED && distinctLabels.isNotEmpty()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                            ) {
+                                val allLabelsSelected = selectedBookmarkLabel == null
+                                Surface(
+                                    color = if (allLabelsSelected) Color.White.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.05f),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { selectedBookmarkLabel = null }
+                                ) {
+                                    Text(
+                                        text = "Tüm Etiketler",
+                                        color = if (allLabelsSelected) Color.White else Color(0xFFB4B4BE),
+                                        fontSize = 11.sp,
+                                        fontWeight = if (allLabelsSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                                distinctLabels.forEach { (lbl, cnt) ->
+                                    val isLblSelected = selectedBookmarkLabel.equals(lbl, ignoreCase = true)
+                                    Surface(
+                                        color = if (isLblSelected) Color(0x33FFB300) else Color.White.copy(alpha = 0.05f),
+                                        border = if (isLblSelected) BorderStroke(1.dp, Color(0xFFFFB300)) else null,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .clickable {
+                                                selectedBookmarkLabel = if (isLblSelected) null else lbl
+                                            }
+                                    ) {
+                                        Text(
+                                            text = "$lbl ($cnt)",
+                                            color = if (isLblSelected) Color(0xFFFFCA28) else Color(0xFFD0D0DA),
+                                            fontSize = 11.sp,
+                                            fontWeight = if (isLblSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (filteredPages.isEmpty()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize().padding(28.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        val emptyText = when (activeFilter) {
+                            PageGridFilter.BOOKMARKED -> if (selectedBookmarkLabel != null) {
+                                "\"$selectedBookmarkLabel\" etiketli yer imi bulunamadı."
+                            } else {
+                                "Henüz yer imli sayfa yok.\nHerhangi bir sayfaya uzun basarak etiketli yer imi ekleyebilirsin."
+                            }
+                            PageGridFilter.ANNOTATED -> "Henüz not veya çizim içeren sayfa yok."
+                            PageGridFilter.GHOST_SHEET -> "Henüz dolu hayalet yaprağı olan sayfa yok."
+                            PageGridFilter.ALL -> "Gösterilecek sayfa bulunamadı."
+                        }
+                        Text(
+                            text = emptyText,
+                            color = Color(0xFFB4B4BE),
+                            fontSize = 14.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        FilledTonalButton(
+                            onClick = {
+                                activeFilterName = PageGridFilter.ALL.name
+                                selectedBookmarkLabel = null
+                            }
+                        ) {
+                            Text("Tüm Sayfaları Göster")
+                        }
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Fixed(columnCount),
+                        contentPadding = PaddingValues(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(filteredPages, key = { it }) { pageIndex ->
+                            PageGridThumbnailCell(
+                                controller = controller,
+                                pageIndex = pageIndex,
+                                isCurrent = pageIndex in highlightedPages,
+                                hasNotes = pageIndex in annotatedPages,
+                                hasGhostSheet = pageIndex in ghostSheetPages,
+                                bookmark = bookmarkSnapshot.get(pageIndex),
+                                colorFilter = thumbColorFilter,
+                                onClick = { onSelectPage(pageIndex) },
+                                onEditBookmark = { onEditBookmark(pageIndex) }
+                            )
+                        }
                     }
                 }
             }
@@ -3132,6 +3581,7 @@ private fun PageGridOverlay(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PageGridThumbnailCell(
     controller: PdfController,
@@ -3139,8 +3589,10 @@ private fun PageGridThumbnailCell(
     isCurrent: Boolean,
     hasNotes: Boolean,
     hasGhostSheet: Boolean,
+    bookmark: PageBookmark?,
     colorFilter: ColorFilter?,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onEditBookmark: () -> Unit
 ) {
     var thumb by remember(controller, pageIndex) { mutableStateOf(controller.getCachedThumb(pageIndex)) }
     LaunchedEffect(controller, pageIndex) { if (thumb == null) thumb = controller.renderThumbnail(pageIndex, 340) }
@@ -3151,9 +3603,17 @@ private fun PageGridThumbnailCell(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = Color(0xFF1D1F26)),
-        border = if (isCurrent) BorderStroke(2.5.dp, MaterialTheme.colorScheme.primary) else BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        border = if (isCurrent) BorderStroke(2.5.dp, MaterialTheme.colorScheme.primary)
+        else if (bookmark != null) BorderStroke(1.dp, Color(bookmark.color.argb).copy(alpha = 0.5f))
+        else BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onEditBookmark
+            )
     ) {
         Column(modifier = Modifier.padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(
@@ -3164,6 +3624,30 @@ private fun PageGridThumbnailCell(
                 val bmp = thumb
                 if (bmp != null) Image(bitmap = bmp.asImageBitmap(), contentDescription = "Sayfa ${pageIndex + 1}", contentScale = ContentScale.Fit, colorFilter = colorFilter, modifier = Modifier.fillMaxSize())
                 else CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+
+                if (bookmark != null) {
+                    Surface(
+                        color = Color(0xCC12141A),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(4.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onEditBookmark)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp)
+                        ) {
+                            BookmarkRibbonIcon(
+                                filled = true,
+                                color = Color(bookmark.color.argb),
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+
                 if (hasNotes || hasGhostSheet) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -3180,6 +3664,26 @@ private fun PageGridThumbnailCell(
             }
             Spacer(modifier = Modifier.height(5.dp))
             Text("${pageIndex + 1}", color = if (isCurrent) MaterialTheme.colorScheme.primary else Color(0xFFD0D0DA), fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium, fontSize = 12.sp)
+            if (bookmark != null && bookmark.normalizedLabel.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(3.dp))
+                Surface(
+                    color = Color(bookmark.color.argb).copy(alpha = 0.20f),
+                    border = BorderStroke(0.5.dp, Color(bookmark.color.argb).copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = bookmark.normalizedLabel,
+                        color = Color(bookmark.color.argb),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                    )
+                }
+            }
         }
     }
 }
