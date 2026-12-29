@@ -24,6 +24,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -1137,6 +1138,7 @@ private fun PhotoOrderRow(
 @Composable
 fun PdfConverterSheet(
     recentPdfs: List<RecentPdf>,
+    onOpenNotePackageImport: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onOpenGeneratedPdf: (Uri, String) -> Unit
 ) {
@@ -1245,6 +1247,53 @@ fun PdfConverterSheet(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
+
+            if (onOpenNotePackageImport != null) {
+                Surface(
+                    color = Color(0xFF212634),
+                    border = BorderStroke(1.dp, Color(0xFF40C4FF).copy(alpha = 0.40f)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(enabled = !isProcessing, onClick = onOpenNotePackageImport)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "📦 Not Paketi Aç / İçe Aktar",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = ".updfpkg.zip yedek paketini PDF ve tüm notlarıyla geri yükle",
+                                color = Color(0xFFA8B0C0),
+                                fontSize = 12.sp
+                            )
+                        }
+                        Surface(
+                            color = Color(0xFF0288D1),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = "Aç →",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
 
             Row(
                 modifier = Modifier

@@ -420,6 +420,27 @@ class PageBookmarkState(
         }
     }
 
+    fun cancelPendingSave() {
+        saveJob?.cancel()
+        saveJob = null
+    }
+
+    /**
+     * Paket içe aktarma sonrası yer imlerini canlı state'e uygular ve disk senkronizasyon
+     * sürümünü günceller.
+     */
+    fun applyImportedSnapshot(imported: DocumentBookmarks, alreadyPersisted: Boolean = true) {
+        cancelPendingSave()
+        bookmarksByPage.clear()
+        bookmarksByPage.putAll(imported.bookmarksByPage)
+        if (alreadyPersisted) {
+            mutationVersion++
+            persistedVersion = mutationVersion
+        } else {
+            scheduleSave()
+        }
+    }
+
     suspend fun loadFromDisk() {
         val loaded = PageBookmarkStore.load(appContext, uriString)
         if (mutationVersion == 0L) {

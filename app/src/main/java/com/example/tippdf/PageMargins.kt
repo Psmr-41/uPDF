@@ -675,6 +675,29 @@ class PageMarginState(
         if (hadAny) scheduleSave()
     }
 
+    fun cancelPendingSave() {
+        saveJob?.cancel()
+        saveJob = null
+    }
+
+    /**
+     * Paket içe aktarma sonrası kenar boşluklarını canlı state'e uygular ve disk senkronizasyon
+     * sürümünü günceller.
+     */
+    fun applyImportedSnapshot(imported: DocumentPageMargins, alreadyPersisted: Boolean = true) {
+        cancelPendingSave()
+        val norm = imported.normalized()
+        defaultMargin = norm.defaultMargin
+        pageOverrides.clear()
+        pageOverrides.putAll(norm.pageOverrides)
+        if (alreadyPersisted) {
+            mutationVersion++
+            persistedVersion = mutationVersion
+        } else {
+            scheduleSave()
+        }
+    }
+
     suspend fun loadFromDisk() {
         val loaded = PageMarginStore.load(appContext, uriString)
         if (mutationVersion == 0L) {

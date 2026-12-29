@@ -825,6 +825,7 @@ fun ExportAnnotatedPdfDialog(
     ghostSheets: DocumentGhostSheets? = null,
     pageMargins: DocumentPageMargins? = null,
     pageCount: Int = 0,
+    onOpenNotePackage: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onOpenExportedPdf: (Uri, String) -> Unit
 ) {
@@ -1015,6 +1016,44 @@ fun ExportAnnotatedPdfDialog(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text("Sayfalar işleniyor...", color = Color(0xFFB4B4BE), fontSize = 12.sp)
+                    }
+
+                    if (onOpenNotePackage != null && !isExporting) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Surface(
+                            color = Color.White.copy(alpha = 0.05f),
+                            border = BorderStroke(1.dp, Color(0xFF40C4FF).copy(alpha = 0.35f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onOpenNotePackage)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = "📦 Not Paketi (Yedekle / İçe Aktar)",
+                                        color = Color(0xFF80D8FF),
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp
+                                    )
+                                    Text(
+                                        text = "Tüm katmanları düzenlenebilir .updfpkg.zip olarak yedekle veya paylaş",
+                                        color = Color(0xFF9E9EA8),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Text("→", color = Color(0xFF80D8FF), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }

@@ -716,6 +716,26 @@ class PdfAnnotationState(
         redoStack.clear()
     }
 
+    fun cancelPendingSave() {
+        saveJob?.cancel()
+        saveJob = null
+    }
+
+    /**
+     * Paket içe aktarma sonrası canlı durumu anında yeniler; bekleyen debounce kaydını iptal eder
+     * ve tutarlılık için undo/redo yığınlarını sıfırlar.
+     */
+    fun applyImportedSnapshot(imported: DocumentAnnotations, persistNow: Boolean = false) {
+        cancelPendingSave()
+        loadInitial(imported)
+        if (persistNow) {
+            val snap = snapshot()
+            saveJob = scope.launch {
+                AnnotationStore.save(context, uriString, snap)
+            }
+        }
+    }
+
     private fun pushUndo(action: AnnotationAction) {
         undoStack.add(action)
         if (undoStack.size > 150) undoStack.removeAt(0)

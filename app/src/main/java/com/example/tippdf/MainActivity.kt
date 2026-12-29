@@ -1194,6 +1194,8 @@ fun TipPdfApp(
     var pendingPhotoUris by remember { mutableStateOf<List<Uri>?>(null) }
     var showConverterSheet by remember { mutableStateOf(false) }
     var showNotebookCreator by remember { mutableStateOf(false) }
+    var showStandalonePackageImport by remember { mutableStateOf(false) }
+    var exportingRecentPackage by remember { mutableStateOf<RecentPdf?>(null) }
     var importingRequestId by remember { mutableStateOf<Long?>(null) }
 
     val darkMode = DarkMode.fromName(darkModeName)
@@ -1221,6 +1223,8 @@ fun TipPdfApp(
         pendingPhotoUris = null
         showConverterSheet = false
         showNotebookCreator = false
+        showStandalonePackageImport = false
+        exportingRecentPackage = null
         activeNotebookId = null
         activeTitle = title
         activePageIndex = startPage ?: existing?.lastPage ?: 0
@@ -1342,6 +1346,7 @@ fun TipPdfApp(
                 onStartPhotoToPdf = { photoPickerLauncher.launch("image/*") },
                 onOpenConverter = { showConverterSheet = true },
                 onOpenRecent = { item -> openPdfUri(Uri.parse(item.uriString), startPage = item.lastPage, knownTitle = item.title) },
+                onExportRecentPackage = { item -> exportingRecentPackage = item },
                 onRemoveRecent = { item -> recentPdfs = RecentPdfStore.remove(context, item.uriString) }
             )
 
@@ -1371,11 +1376,36 @@ fun TipPdfApp(
             if (showConverterSheet) {
                 PdfConverterSheet(
                     recentPdfs = recentPdfs,
+                    onOpenNotePackageImport = {
+                        showConverterSheet = false
+                        showStandalonePackageImport = true
+                    },
                     onDismiss = { showConverterSheet = false },
                     onOpenGeneratedPdf = { uri, title ->
                         showConverterSheet = false
                         openPdfUri(uri = uri, startPage = 0, knownTitle = title)
                     }
+                )
+            }
+
+            if (showStandalonePackageImport) {
+                StandalonePackageImportDialog(
+                    recentPdfs = recentPdfs,
+                    onOpenPdfWithNotes = { uri, title ->
+                        showStandalonePackageImport = false
+                        openPdfUri(uri = uri, startPage = 0, knownTitle = title)
+                    },
+                    onDismiss = { showStandalonePackageImport = false }
+                )
+            }
+
+            val pkgTarget = exportingRecentPackage
+            if (pkgTarget != null) {
+                ExportNotePackageDialog(
+                    sourceUri = Uri.parse(pkgTarget.uriString),
+                    sourceTitle = pkgTarget.title,
+                    knownPageCount = pkgTarget.pageCount,
+                    onDismiss = { exportingRecentPackage = null }
                 )
             }
         }
@@ -1418,6 +1448,7 @@ private fun HomeLibraryScreen(
     onStartPhotoToPdf: () -> Unit,
     onOpenConverter: () -> Unit,
     onOpenRecent: (RecentPdf) -> Unit,
+    onExportRecentPackage: (RecentPdf) -> Unit,
     onRemoveRecent: (RecentPdf) -> Unit
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -1535,7 +1566,12 @@ private fun HomeLibraryScreen(
                     }
                 } else {
                     items(filteredPdfs, key = { it.uriString }) { item ->
-                        RecentPdfCard(item, onOpen = { onOpenRecent(item) }, onRemove = { onRemoveRecent(item) })
+                        RecentPdfCard(
+                            item = item,
+                            onOpen = { onOpenRecent(item) },
+                            onExportPackage = { onExportRecentPackage(item) },
+                            onRemove = { onRemoveRecent(item) }
+                        )
                     }
                 }
             }
@@ -1716,7 +1752,13 @@ private fun ContinueReadingCard(item: RecentPdf, onClick: () -> Unit) {
 }
 
 @Composable
-private fun RecentPdfCard(item: RecentPdf, onOpen: () -> Unit, onRemove: () -> Unit) {
+private fun RecentPdfCard(
+    item: RecentPdf,
+    onOpen: () -> Unit,
+    onExportPackage: () -> Unit,
+    onRemove: () -> Unit
+) {
+    var showCardMenu by remember { mutableStateOf(false) }
     val progress = if (item.pageCount > 0) ((item.lastPage + 1).toFloat() / item.pageCount).coerceIn(0f, 1f) else 0f
     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1C1D22)), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
         Column(modifier = Modifier.padding(12.dp)) {
@@ -1736,9 +1778,37 @@ private fun RecentPdfCard(item: RecentPdf, onOpen: () -> Unit, onRemove: () -> U
                 Spacer(modifier = Modifier.height(6.dp))
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(formatRelativeTime(item.lastOpenedMs), fontSize = 11.sp, color = Color(0xFF9494A0), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                TextButton(onClick = onRemove, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp), modifier = Modifier.height(28.dp)) {
-                    Text("Kaldır", fontSize = 11.sp, color = Color(0xFFCF7B7B))
+                Text(formatRelativeTime(item.lastOpenedMs), fontSize = 11.sp, color = Color(0xFF9494A0), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Box {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable { showCardMenu = true }
+                    ) {
+                        Text("⋮", color = Color(0xFFB4B4BE), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
+                    DropdownMenu(
+                        expanded = showCardMenu,
+                        onDismissRequest = { showCardMenu = false },
+                        containerColor = Color(0xFF23252D)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("📦 Not Paketini Yedekle / Paylaş", color = Color.White) },
+                            onClick = {
+                                showCardMenu = false
+                                onExportPackage()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Listeden Kaldır", color = Color(0xFFEF9A9A)) },
+                            onClick = {
+                                showCardMenu = false
+                                onRemove()
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -1814,6 +1884,9 @@ private fun PdfReaderScreen(
     var revealedTapeIds by remember { mutableStateOf(emptySet<Long>()) }
     var textEditorRequest by remember { mutableStateOf<TextEditorRequest?>(null) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var showNotePackageHub by remember { mutableStateOf(false) }
+    var showNotePackageExport by remember { mutableStateOf(false) }
+    var pendingImportPackageUri by remember { mutableStateOf<Uri?>(null) }
     var lastTapeToggleMs by remember { mutableLongStateOf(0L) }
 
     val activeTool = DrawingTool.fromName(activeToolName)
@@ -1879,6 +1952,14 @@ private fun PdfReaderScreen(
             val targetPage = multiPageGroups[targetGroup].first()
             scale = 1f; offsetX = 0f; offsetY = 0f
             jumpRequests.tryEmit(targetPage)
+        }
+    }
+
+    val notePackagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            pendingImportPackageUri = uri
         }
     }
 
@@ -1975,6 +2056,9 @@ private fun PdfReaderScreen(
                 !showPageGrid &&
                 !showClearPageDialog &&
                 !showExportDialog &&
+                !showNotePackageHub &&
+                !showNotePackageExport &&
+                pendingImportPackageUri == null &&
                 !showLayerDialog &&
                 !showSourceNotebookPicker &&
                 pendingNotebookMatch == null &&
@@ -2050,6 +2134,9 @@ private fun PdfReaderScreen(
         val hasBlockingDialog = showGoToPageDialog ||
                 showClearPageDialog ||
                 showExportDialog ||
+                showNotePackageHub ||
+                showNotePackageExport ||
+                pendingImportPackageUri != null ||
                 showLayerDialog ||
                 showSourceNotebookPicker ||
                 pendingNotebookMatch != null ||
@@ -2802,6 +2889,13 @@ private fun PdfReaderScreen(
                                         }
                                     )
                                     DropdownMenuItem(
+                                        text = { Text("📦 Not Paketi (Yedekle / İçe Aktar)", color = Color.White) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showNotePackageHub = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("⚙ Görünüm Ayarları", color = Color.White) },
                                         onClick = {
                                             showOverflowMenu = false
@@ -3269,8 +3363,85 @@ private fun PdfReaderScreen(
                 ghostSheets = ghostSheetState.snapshot(),
                 pageMargins = marginState.snapshot(),
                 pageCount = controller?.pageCount ?: 0,
+                onOpenNotePackage = {
+                    showExportDialog = false
+                    showNotePackageHub = true
+                },
                 onDismiss = { showExportDialog = false },
                 onOpenExportedPdf = { uri, newTitle -> showExportDialog = false; onOpenExportedPdf(uri, newTitle) }
+            )
+        }
+
+        if (showNotePackageHub) {
+            val liveAnn = annotationState.snapshot()
+            val liveGhost = ghostSheetState.snapshot()
+            val liveBm = bookmarkState.snapshot()
+            val liveMargin = marginState.snapshot()
+            val uniqueImgCount = remember(liveAnn, liveGhost) {
+                val set = HashSet<String>()
+                liveAnn.imageNotesByPage.values.flatten().forEach { if (it.filePath.isNotBlank()) set.add(it.filePath) }
+                liveGhost.sheetsByPage.values.flatMap { it.imageNotes }.forEach { if (it.filePath.isNotBlank()) set.add(it.filePath) }
+                set.size
+            }
+            NotePackageHubDialog(
+                documentTitle = title,
+                summary = PdfNotePackageEngine.computeSummary(
+                    annotations = liveAnn,
+                    ghostSheets = liveGhost,
+                    bookmarks = liveBm,
+                    margins = liveMargin,
+                    bundledImageCount = uniqueImgCount
+                ),
+                onExportPackage = {
+                    showNotePackageHub = false
+                    showNotePackageExport = true
+                },
+                onImportPackage = {
+                    showNotePackageHub = false
+                    notePackagePickerLauncher.launch(NOTE_PACKAGE_PICKER_MIME_TYPES)
+                },
+                onDismiss = { showNotePackageHub = false }
+            )
+        }
+
+        if (showNotePackageExport) {
+            ExportNotePackageDialog(
+                sourceUri = pdfUri,
+                sourceTitle = title,
+                knownPageCount = controller?.pageCount ?: 0,
+                liveAnnotations = annotationState.snapshot(),
+                liveGhostSheets = ghostSheetState.snapshot(),
+                liveBookmarks = bookmarkState.snapshot(),
+                liveMargins = marginState.snapshot(),
+                onDismiss = { showNotePackageExport = false }
+            )
+        }
+
+        val importPkgUri = pendingImportPackageUri
+        if (importPkgUri != null) {
+            ImportNotePackageDialog(
+                packageUri = importPkgUri,
+                targetPdfUri = pdfUri,
+                targetPdfPageCount = controller?.pageCount ?: 0,
+                annotationState = annotationState,
+                ghostSheetState = ghostSheetState,
+                bookmarkState = bookmarkState,
+                marginState = marginState,
+                onImported = { res ->
+                    pendingImportPackageUri = null
+                    selectedOverlayId = null
+                    OverlayGestureState.clearSelectionBounds()
+                    revealedTapeIds = emptySet()
+                    resetZoom()
+                    val msg = buildString {
+                        append("Not paketi içe aktarıldı")
+                        if (res.skippedOutOfRangePages > 0) {
+                            append(" (${res.skippedOutOfRangePages} taşan sayfa atlandı)")
+                        }
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                },
+                onDismiss = { pendingImportPackageUri = null }
             )
         }
 
@@ -3336,6 +3507,12 @@ private fun PdfReaderScreen(
                     {
                         showSettingsSheet = false
                         showMarginSheet = true
+                    }
+                } else null,
+                onOpenNotePackage = if (controller != null && controller.pageCount > 0) {
+                    {
+                        showSettingsSheet = false
+                        showNotePackageHub = true
                     }
                 } else null,
                 onSelectViewMode = { mode ->
@@ -3809,6 +3986,7 @@ private fun ViewerSettingsSheet(
     settings: ViewerSettings,
     hasActivePageMargin: Boolean = false,
     onOpenPageMargins: (() -> Unit)? = null,
+    onOpenNotePackage: (() -> Unit)? = null,
     onSelectViewMode: (ViewMode) -> Unit,
     onUpdate: (ViewerSettings) -> Unit,
     onDismiss: () -> Unit
@@ -3864,6 +4042,53 @@ private fun ViewerSettingsSheet(
                         ) {
                             Text(
                                 text = if (hasActivePageMargin) "Aktif →" else "Ayarla →",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+                if (onOpenNotePackage == null) SettingsDivider() else Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            if (onOpenNotePackage != null) {
+                Surface(
+                    color = Color.White.copy(alpha = 0.05f),
+                    border = BorderStroke(1.dp, Color(0xFF40C4FF).copy(alpha = 0.35f)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenNotePackage)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "📦 Not Paketi (Yedekle / İçe Aktar)",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Tüm not katmanlarını tek .updfpkg.zip paketinde paylaş veya geri yükle",
+                                fontSize = 12.sp,
+                                color = Color(0xFF9E9EA8)
+                            )
+                        }
+                        Surface(
+                            color = Color.White.copy(alpha = 0.10f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = "Aç →",
                                 color = Color.White,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,

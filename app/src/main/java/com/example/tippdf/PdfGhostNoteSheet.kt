@@ -123,7 +123,7 @@ enum class GhostSheetExportMode(val label: String, val description: String) {
 // =========================================================================
 
 object PdfGhostSheetStore {
-    private const val STORAGE_DIR_NAME = "pdf_ghost_sheets"
+    internal const val STORAGE_DIR_NAME = "pdf_ghost_sheets"
 
     fun sha256Hex(input: String): String = com.example.tippdf.sha256Hex(input)
 
@@ -434,7 +434,8 @@ sealed class GhostSheetAction {
 }
 
 class PdfGhostSheetState(
-    private val onPersist: ((DocumentGhostSheets) -> Unit)? = null
+    private val onPersist: ((DocumentGhostSheets) -> Unit)? = null,
+    private val onCancelPendingPersist: (() -> Unit)? = null
 ) {
     val strokesByPage = mutableStateMapOf<Int, List<InkStroke>>()
     val textNotesByPage = mutableStateMapOf<Int, List<TextNoteItem>>()
@@ -502,6 +503,18 @@ class PdfGhostSheetState(
         }
         undoStack.clear()
         redoStack.clear()
+    }
+
+    fun cancelPendingSave() {
+        onCancelPendingPersist?.invoke()
+    }
+
+    fun applyImportedSnapshot(imported: DocumentGhostSheets, persistNow: Boolean = false) {
+        cancelPendingSave()
+        loadInitial(imported)
+        if (persistNow) {
+            triggerPersist()
+        }
     }
 
     private fun triggerPersist() {
@@ -750,6 +763,10 @@ fun rememberPdfGhostSheetState(uriString: String): PdfGhostSheetState {
                     delay(160L)
                     PdfGhostSheetStore.save(context, uriString, snap)
                 }
+            },
+            onCancelPendingPersist = {
+                saveJobRef[0]?.cancel()
+                saveJobRef[0] = null
             }
         )
     }
