@@ -124,7 +124,8 @@ data class InfiniteNotebookMeta(
 data class InfiniteNotebookContent(
     val strokes: List<InkStroke> = emptyList(),
     val textNotes: List<TextNoteItem> = emptyList(),
-    val imageNotes: List<ImageNoteItem> = emptyList()
+    val imageNotes: List<ImageNoteItem> = emptyList(),
+    val slideCards: List<GhostSlideCard> = emptyList()
 )
 
 object InfiniteNotebookStore {
@@ -304,7 +305,9 @@ object InfiniteNotebookStore {
                     }
                 }
 
-                InfiniteNotebookContent(strokes, texts, images)
+                val slideCards = GhostSlideJson.fromJsonArray(root.optJSONArray("slideCards"))
+
+                InfiniteNotebookContent(strokes, texts, images, slideCards)
             }.getOrDefault(InfiniteNotebookContent())
         }
 
@@ -378,10 +381,13 @@ object InfiniteNotebookStore {
                 }
 
                 val root = JSONObject().apply {
-                    put("v", 2)
+                    put("v", 3)
                     put("strokes", strokesArr)
                     put("texts", textsArr)
                     put("images", imgsArr)
+                    if (content.slideCards.isNotEmpty()) {
+                        put("slideCards", GhostSlideJson.toJsonArray(content.slideCards))
+                    }
                 }
                 val f = dataFile(context, id)
                 val tmp = File(f.parentFile, "${f.name}.tmp")
@@ -451,6 +457,10 @@ object InfiniteNotebookPdfExporter {
             rawSpans.add(VerticalSpan(img.yNorm.coerceAtLeast(0f), img.yNorm + img.heightNorm + 0.008f))
         }
 
+        content.slideCards.forEach { card ->
+            rawSpans.add(VerticalSpan(card.headerTopNorm, card.bottomNorm + 0.01f))
+        }
+
         val maxContentY = (rawSpans.maxOfOrNull { it.bottom } ?: USABLE_HEIGHT_NORM).coerceAtLeast(USABLE_HEIGHT_NORM)
         val rawSlices = computeSmartSlices(rawSpans, maxContentY)
         return rawSlices.mapIndexed { idx, (top, bottom) ->
@@ -510,6 +520,12 @@ object InfiniteNotebookPdfExporter {
         canvas.save()
         canvas.clipRect(0f, marginPx, wFloat, clipBottomPx)
         canvas.translate(0f, marginPx - sliceTop * wFloat)
+
+        content.slideCards.forEach { card ->
+            if (card.bottomNorm >= sliceTop - 0.08f && card.headerTopNorm <= sliceBottom + 0.08f) {
+                drawAndroidSlideCardOnSheet(canvas, card, wFloat, isDarkPaper, imgPaint)
+            }
+        }
 
         layerOrder.forEach { layer ->
             when (layer) {
@@ -662,7 +678,7 @@ object InfiniteNotebookPdfExporter {
         return result
     }
 
-    private fun drawPdfPaperPattern(
+    internal fun drawPdfPaperPattern(
         canvas: AndroidCanvas,
         w: Float,
         h: Float,
@@ -818,6 +834,19 @@ private sealed class NotebookUndoAction {
     data class AddImage(val item: ImageNoteItem) : NotebookUndoAction()
     data class UpdateImage(val oldItem: ImageNoteItem, val newItem: ImageNoteItem) : NotebookUndoAction()
     data class RemoveImage(val item: ImageNoteItem, val index: Int) : NotebookUndoAction()
+    data class AddSlideCard(val card: GhostSlideCard) : NotebookUndoAction()
+    data class UpdateSlideCard(val oldCard: GhostSlideCard, val newCard: GhostSlideCard) : NotebookUndoAction()
+    data class RemoveSlideCard(val card: GhostSlideCard, val index: Int) : NotebookUndoAction()
+    data class RemoveSlideCardWithContents(
+        val card: GhostSlideCard,
+        val index: Int,
+        val oldStrokes: List<InkStroke>,
+        val oldTexts: List<TextNoteItem>,
+        val oldImages: List<ImageNoteItem>,
+        val newStrokes: List<InkStroke>,
+        val newTexts: List<TextNoteItem>,
+        val newImages: List<ImageNoteItem>
+    ) : NotebookUndoAction()
     data class ClearAll(val old: InfiniteNotebookContent) : NotebookUndoAction()
 }
 
@@ -874,6 +903,7 @@ fun InfiniteNotebookScreen(
     var strokes by remember(meta.id) { mutableStateOf<List<InkStroke>>(emptyList()) }
     var textNotes by remember(meta.id) { mutableStateOf<List<TextNoteItem>>(emptyList()) }
     var imageNotes by remember(meta.id) { mutableStateOf<List<ImageNoteItem>>(emptyList()) }
+    var slideCards by remember(meta.id) { mutableStateOf<List<GhostSlideCard>>(emptyList()) }
     val undoStack = remember(meta.id) { mutableStateListOf<NotebookUndoAction>() }
     val redoStack = remember(meta.id) { mutableStateListOf<NotebookUndoAction>() }
     var saveJob by remember { mutableStateOf<Job?>(null) }
@@ -883,12 +913,13 @@ fun InfiniteNotebookScreen(
         strokes = loaded.strokes
         textNotes = loaded.textNotes
         imageNotes = loaded.imageNotes
+        slideCards = loaded.slideCards
         undoStack.clear()
         redoStack.clear()
     }
 
     fun persistNow() {
-        val snap = InfiniteNotebookContent(strokes, textNotes, imageNotes)
+        val snap = InfiniteNotebookContent(strokes, textNotes, imageNotes, slideCards)
         saveJob?.cancel()
         saveJob = scope.launch {
             delay(180L)
@@ -915,10 +946,20 @@ fun InfiniteNotebookScreen(
             is NotebookUndoAction.AddImage -> imageNotes = imageNotes.filterNot { it.id == act.item.id }
             is NotebookUndoAction.UpdateImage -> imageNotes = imageNotes.map { if (it.id == act.newItem.id) act.oldItem else it }
             is NotebookUndoAction.RemoveImage -> imageNotes = imageNotes.toMutableList().apply { add(act.index.coerceIn(0, size), act.item) }
+            is NotebookUndoAction.AddSlideCard -> slideCards = slideCards.filterNot { it.id == act.card.id }
+            is NotebookUndoAction.UpdateSlideCard -> slideCards = slideCards.map { if (it.id == act.newCard.id) act.oldCard else it }
+            is NotebookUndoAction.RemoveSlideCard -> slideCards = slideCards.toMutableList().apply { add(act.index.coerceIn(0, size), act.card) }
+            is NotebookUndoAction.RemoveSlideCardWithContents -> {
+                slideCards = slideCards.toMutableList().apply { add(act.index.coerceIn(0, size), act.card) }
+                strokes = act.oldStrokes
+                textNotes = act.oldTexts
+                imageNotes = act.oldImages
+            }
             is NotebookUndoAction.ClearAll -> {
                 strokes = act.old.strokes
                 textNotes = act.old.textNotes
                 imageNotes = act.old.imageNotes
+                slideCards = act.old.slideCards
             }
         }
         redoStack.add(act)
@@ -937,10 +978,20 @@ fun InfiniteNotebookScreen(
             is NotebookUndoAction.AddImage -> imageNotes = imageNotes + act.item
             is NotebookUndoAction.UpdateImage -> imageNotes = imageNotes.map { if (it.id == act.oldItem.id) act.newItem else it }
             is NotebookUndoAction.RemoveImage -> imageNotes = imageNotes.filterNot { it.id == act.item.id }
+            is NotebookUndoAction.AddSlideCard -> slideCards = slideCards + act.card
+            is NotebookUndoAction.UpdateSlideCard -> slideCards = slideCards.map { if (it.id == act.oldCard.id) act.newCard else it }
+            is NotebookUndoAction.RemoveSlideCard -> slideCards = slideCards.filterNot { it.id == act.card.id }
+            is NotebookUndoAction.RemoveSlideCardWithContents -> {
+                slideCards = slideCards.filterNot { it.id == act.card.id }
+                strokes = act.newStrokes
+                textNotes = act.newTexts
+                imageNotes = act.newImages
+            }
             is NotebookUndoAction.ClearAll -> {
                 strokes = emptyList()
                 textNotes = emptyList()
                 imageNotes = emptyList()
+                slideCards = emptyList()
             }
         }
         undoStack.add(act)
@@ -987,11 +1038,13 @@ fun InfiniteNotebookScreen(
     var showClearDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
     var showPageGrid by remember(meta.id) { mutableStateOf(false) }
+    var editingSlideCardId by remember(meta.id) { mutableStateOf<Long?>(null) }
+    var pendingRefCardId by remember(meta.id) { mutableStateOf<Long?>(null) }
     var isToolbarCollapsed by remember(meta.id) { mutableStateOf(false) }
     var pageJumpJob by remember { mutableStateOf<Job?>(null) }
 
-    val contentSnapshot = remember(strokes, textNotes, imageNotes) {
-        InfiniteNotebookContent(strokes, textNotes, imageNotes)
+    val contentSnapshot = remember(strokes, textNotes, imageNotes, slideCards) {
+        InfiniteNotebookContent(strokes, textNotes, imageNotes, slideCards)
     }
     var pageSlices by remember(meta.id) {
         mutableStateOf(listOf(NotebookPageSlice(0, 0f, InfiniteNotebookPdfExporter.USABLE_HEIGHT_NORM)))
@@ -1017,6 +1070,7 @@ fun InfiniteNotebookScreen(
                 editingImageCrop == null &&
                 editingColorSlot == null &&
                 editingSizeSlot == null &&
+                editingSlideCardId == null &&
                 !showLayerDialog &&
                 !showClearDialog &&
                 !showExportDialog &&
@@ -1024,11 +1078,12 @@ fun InfiniteNotebookScreen(
         keepScreenOn = keepScreenOn
     )
 
-    val maxContentY = remember(strokes, textNotes, imageNotes, pageSlices) {
+    val maxContentY = remember(strokes, textNotes, imageNotes, slideCards, pageSlices) {
         var maxY = 0f
         strokes.forEach { s -> s.points.forEach { if (it.y > maxY) maxY = it.y } }
         textNotes.forEach { n -> if (n.yNorm + 0.2f > maxY) maxY = n.yNorm + 0.2f }
         imageNotes.forEach { img -> if (img.yNorm + img.heightNorm > maxY) maxY = img.yNorm + img.heightNorm }
+        slideCards.forEach { card -> if (card.bottomNorm > maxY) maxY = card.bottomNorm }
         val sliceBottom = pageSlices.lastOrNull()?.bottomNorm ?: 0f
         max(maxY, sliceBottom)
     }
@@ -1079,6 +1134,25 @@ fun InfiniteNotebookScreen(
         }
     }
 
+    val referenceImagePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val targetCardId = pendingRefCardId
+        pendingRefCardId = null
+        if (uri != null && targetCardId != null) {
+            scope.launch {
+                val imported = OverlayImageStore.importImage(context, uri) ?: return@launch
+                val (filePath, _) = imported
+                val old = slideCards.firstOrNull { it.id == targetCardId } ?: return@launch
+                val updated = old.copy(
+                    referenceImagePath = filePath,
+                    referenceVisible = true,
+                    referenceLocked = true
+                )
+                slideCards = slideCards.map { if (it.id == targetCardId) updated else it }
+                pushUndo(NotebookUndoAction.UpdateSlideCard(old, updated))
+            }
+        }
+    }
+
     LaunchedEffect(activeTool) {
         selectedItemId = null
         OverlayGestureState.clearSelectionBounds()
@@ -1115,6 +1189,7 @@ fun InfiniteNotebookScreen(
                 editingImageCrop != null ||
                 editingColorSlot != null ||
                 editingSizeSlot != null ||
+                editingSlideCardId != null ||
                 showLayerDialog ||
                 showClearDialog ||
                 showExportDialog
@@ -1202,25 +1277,53 @@ fun InfiniteNotebookScreen(
         showPageGrid = true
     }
 
-    fun jumpToPageSlice(slice: NotebookPageSlice) {
+    fun jumpToNormY(targetNormY: Float) {
         pageJumpJob?.cancel()
         val vpW = viewportWState.coerceAtLeast(1f)
         val safeScale = scale.coerceIn(MIN_NOTEBOOK_SCALE, MAX_NOTEBOOK_SCALE)
         offsetX = clampOffsetX(offsetX, safeScale, vpW)
-        val maxScrollCeiling = max(maxContentY, slice.topNorm)
-            .coerceAtMost(currentMaxScroll)
-            .coerceAtLeast(0f)
-        val targetY = slice.topNorm.coerceIn(0f, maxScrollCeiling)
-        val startY = scrollYNorm.coerceIn(0f, currentMaxScroll)
+        val safeTarget = targetNormY.coerceAtLeast(0f)
+        val maxScrollCeiling = max(currentMaxScroll, safeTarget + 1.2f)
+        val targetY = safeTarget.coerceIn(0f, maxScrollCeiling)
+        val startY = scrollYNorm.coerceIn(0f, maxScrollCeiling)
         pageJumpJob = scope.launch {
             animate(
                 initialValue = startY,
                 targetValue = targetY,
                 animationSpec = tween(durationMillis = 300)
             ) { value, _ ->
-                scrollYNorm = value.coerceIn(0f, currentMaxScroll)
+                scrollYNorm = value.coerceIn(0f, max(currentMaxScroll, maxScrollCeiling))
             }
         }
+    }
+
+    fun jumpToPageSlice(slice: NotebookPageSlice) {
+        val maxScrollCeiling = max(maxContentY, slice.topNorm)
+            .coerceAtMost(currentMaxScroll)
+            .coerceAtLeast(0f)
+        jumpToNormY(slice.topNorm.coerceIn(0f, maxScrollCeiling))
+    }
+
+    fun addNewSlideCard() {
+        val spec = computeNextSlideCardSpawn(
+            content = contentSnapshot,
+            scrollYNorm = scrollYNorm
+        ) { note ->
+            measureAndroidTextNoteHeightPx(context, note, 1488f) / 1488f
+        }
+        val newCard = GhostSlideCard(
+            id = nextUniqueId(),
+            slideNumber = spec.slideNumber,
+            xNorm = spec.xNorm,
+            yNorm = spec.yNorm,
+            widthNorm = spec.widthNorm,
+            aspectRatio = spec.aspectRatio
+        )
+        slideCards = slideCards + newCard
+        selectedItemId = null
+        OverlayGestureState.clearSelectionBounds()
+        pushUndo(NotebookUndoAction.AddSlideCard(newCard))
+        jumpToNormY((newCard.headerTopNorm - 0.04f).coerceAtLeast(0f))
     }
 
     fun eraseAtWorld(worldPt: NormPoint, sessionId: Long) {
@@ -1483,6 +1586,22 @@ fun InfiniteNotebookScreen(
                             paperTheme = meta.paperTheme,
                             showSideEdges = scale < 0.999f
                         )
+                    }
+
+                    // Hayalet Slayt Kartı çerçeveleri ve kilitli referans görselleri (tüm not katmanlarının altında)
+                    slideCards.forEach { card ->
+                        val topPx = card.headerTopNorm * sheetW - scrollYPx
+                        val bottomPx = card.bottomNorm * sheetW - scrollYPx
+                        if (bottomPx >= -sheetW * 0.6f && topPx <= (viewportH / scale) + sheetW * 0.6f) {
+                            key("slide_bg_${card.id}") {
+                                GhostSlideCardBackground(
+                                    card = card,
+                                    sheetW = sheetW,
+                                    scrollYPx = scrollYPx,
+                                    isDarkPaper = isDarkPaper
+                                )
+                            }
+                        }
                     }
 
                     drawingConfig.layerOrder.forEach { layer ->
@@ -1793,6 +1912,33 @@ fun InfiniteNotebookScreen(
                             }
                         }
                     }
+
+                    // Slayt Kartı başlık şeritleri (çerçeve dışında ince üst şerit, yalnızca tap ile açılır)
+                    slideCards.forEach { card ->
+                        val topPx = card.headerTopNorm * sheetW - scrollYPx
+                        val bottomPx = card.bottomNorm * sheetW - scrollYPx
+                        if (bottomPx >= -sheetW * 0.4f && topPx <= (viewportH / scale) + sheetW * 0.4f) {
+                            key("slide_hdr_${card.id}") {
+                                GhostSlideCardHeader(
+                                    card = card,
+                                    sheetW = sheetW,
+                                    scrollYPx = scrollYPx,
+                                    isDarkPaper = isDarkPaper,
+                                    onEditCard = { editingSlideCardId = card.id },
+                                    onPickReference = {
+                                        pendingRefCardId = card.id
+                                        referenceImagePickerLauncher.launch("image/*")
+                                    },
+                                    onToggleReferenceVisible = {
+                                        val old = slideCards.firstOrNull { it.id == card.id } ?: return@GhostSlideCardHeader
+                                        val updated = old.copy(referenceVisible = !old.referenceVisible)
+                                        slideCards = slideCards.map { if (it.id == card.id) updated else it }
+                                        pushUndo(NotebookUndoAction.UpdateSlideCard(old, updated))
+                                    }
+                                )
+                            }
+                        }
+                    }
                     }
                 }
             }
@@ -1822,7 +1968,7 @@ fun InfiniteNotebookScreen(
                 activeTapeColorArgb = OverlayPalettes.tapeColors[0],
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
-                hasStrokesOnCurrentPage = strokes.isNotEmpty() || textNotes.isNotEmpty() || imageNotes.isNotEmpty(),
+                hasStrokesOnCurrentPage = strokes.isNotEmpty() || textNotes.isNotEmpty() || imageNotes.isNotEmpty() || slideCards.isNotEmpty(),
                 hasAnyAnnotations = true,
                 currentPageIndex = 0,
                 pageCount = 1,
@@ -1862,6 +2008,7 @@ fun InfiniteNotebookScreen(
                 showTapeTool = false,
                 alwaysShowExport = true,
                 onOpenPageGrid = { openPageGrid() },
+                onAddSlideCard = { addNewSlideCard() },
                 onCollapse = { isToolbarCollapsed = true }
             )
         }
@@ -1904,10 +2051,19 @@ fun InfiniteNotebookScreen(
                         )
                     }
                 }
-                val pageBadgeText = if (pageSlices.size > 1) {
-                    "${meta.title} • Sayfa ${activePageIndex + 1}/${pageSlices.size}"
-                } else {
-                    "${meta.title} • Sayfa 1"
+                val pageBadgeText = buildString {
+                    append(meta.title)
+                    if (slideCards.isNotEmpty()) {
+                        append(" • ")
+                        append(slideCards.size)
+                        append(" Slayt")
+                    }
+                    append(" • Sayfa ")
+                    append(activePageIndex + 1)
+                    if (pageSlices.size > 1) {
+                        append("/")
+                        append(pageSlices.size)
+                    }
                 }
                 Surface(
                     color = Color.Black.copy(alpha = 0.62f),
@@ -1945,6 +2101,10 @@ fun InfiniteNotebookScreen(
                 onSelectSlice = { targetSlice ->
                     showPageGrid = false
                     jumpToPageSlice(targetSlice)
+                },
+                onSelectSlideCard = { targetCard ->
+                    showPageGrid = false
+                    jumpToNormY((targetCard.headerTopNorm - 0.04f).coerceAtLeast(0f))
                 },
                 onClose = { showPageGrid = false }
             )
@@ -2051,12 +2211,12 @@ fun InfiniteNotebookScreen(
             AlertDialog(
                 onDismissRequest = { showClearDialog = false },
                 title = { Text("Tüm Not Defterini Temizle") },
-                text = { Text("Bu sonsuz not defterindeki tüm çizim, metin ve görselleri temizlemek istiyor musun? (Geri Al ile kurtarabilirsin)") },
+                text = { Text("Bu sonsuz not defterindeki tüm çizim, metin, görsel ve slayt kartlarını temizlemek istiyor musun? (Geri Al ile kurtarabilirsin)") },
                 confirmButton = {
                     Button(
                         onClick = {
-                            val old = InfiniteNotebookContent(strokes, textNotes, imageNotes)
-                            strokes = emptyList(); textNotes = emptyList(); imageNotes = emptyList()
+                            val old = InfiniteNotebookContent(strokes, textNotes, imageNotes, slideCards)
+                            strokes = emptyList(); textNotes = emptyList(); imageNotes = emptyList(); slideCards = emptyList()
                             selectedItemId = null
                             pushUndo(NotebookUndoAction.ClearAll(old))
                             showClearDialog = false
@@ -2068,10 +2228,76 @@ fun InfiniteNotebookScreen(
             )
         }
 
+        val editCard = editingSlideCardId?.let { id -> slideCards.firstOrNull { it.id == id } }
+        if (editCard != null) {
+            val memberSummary = remember(editCard, strokes, textNotes, imageNotes, slideCards) {
+                GhostSlideProjection.findMemberIds(editCard, contentSnapshot) { note ->
+                    measureAndroidTextNoteHeightPx(context, note, 1488f) / 1488f
+                }
+            }
+            GhostSlideCardEditorDialog(
+                card = editCard,
+                memberSummary = memberSummary,
+                onDismiss = { editingSlideCardId = null },
+                onSave = { updated ->
+                    val old = slideCards.firstOrNull { it.id == updated.id }
+                    if (old != null && old != updated) {
+                        slideCards = slideCards.map { if (it.id == updated.id) updated else it }
+                        pushUndo(NotebookUndoAction.UpdateSlideCard(old, updated))
+                    }
+                    editingSlideCardId = null
+                },
+                onPickReferenceImage = {
+                    pendingRefCardId = editCard.id
+                    referenceImagePickerLauncher.launch("image/*")
+                },
+                onDeleteFrameOnly = {
+                    val idx = slideCards.indexOfFirst { it.id == editCard.id }
+                    if (idx >= 0) {
+                        val removed = slideCards[idx]
+                        slideCards = slideCards.filterNot { it.id == editCard.id }
+                        pushUndo(NotebookUndoAction.RemoveSlideCard(removed, idx))
+                    }
+                    editingSlideCardId = null
+                },
+                onDeleteWithContents = {
+                    val idx = slideCards.indexOfFirst { it.id == editCard.id }
+                    if (idx >= 0) {
+                        val removed = slideCards[idx]
+                        val oldStrokes = strokes
+                        val oldTexts = textNotes
+                        val oldImages = imageNotes
+                        val newStrokes = oldStrokes.filterNot { it.id in memberSummary.strokeIds }
+                        val newTexts = oldTexts.filterNot { it.id in memberSummary.textNoteIds }
+                        val newImages = oldImages.filterNot { it.id in memberSummary.imageNoteIds }
+                        slideCards = slideCards.filterNot { it.id == editCard.id }
+                        strokes = newStrokes
+                        textNotes = newTexts
+                        imageNotes = newImages
+                        selectedItemId = null
+                        OverlayGestureState.clearSelectionBounds()
+                        pushUndo(
+                            NotebookUndoAction.RemoveSlideCardWithContents(
+                                card = removed,
+                                index = idx,
+                                oldStrokes = oldStrokes,
+                                oldTexts = oldTexts,
+                                oldImages = oldImages,
+                                newStrokes = newStrokes,
+                                newTexts = newTexts,
+                                newImages = newImages
+                            )
+                        )
+                    }
+                    editingSlideCardId = null
+                }
+            )
+        }
+
         if (showExportDialog) {
             ExportInfiniteNotebookDialog(
                 meta = meta,
-                content = InfiniteNotebookContent(strokes, textNotes, imageNotes),
+                content = contentSnapshot,
                 layerOrder = drawingConfig.layerOrder,
                 onDismiss = { showExportDialog = false },
                 onOpenPdf = { uri, title ->
@@ -2734,6 +2960,11 @@ private fun InfiniteOverlayTextBox(
     }
 }
 
+private enum class NotebookExportMode {
+    SMART_A4,
+    SLIDE_CARDS
+}
+
 @Composable
 private fun ExportInfiniteNotebookDialog(
     meta: InfiniteNotebookMeta,
@@ -2744,6 +2975,15 @@ private fun ExportInfiniteNotebookDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val hasSlideCards = content.slideCards.isNotEmpty()
+    val hasAnyReferenceImage = remember(content.slideCards) {
+        content.slideCards.any { !it.referenceImagePath.isNullOrBlank() }
+    }
+    var exportMode by remember(hasSlideCards) {
+        mutableStateOf(if (hasSlideCards) NotebookExportMode.SLIDE_CARDS else NotebookExportMode.SMART_A4)
+    }
+    var includeReferenceImages by remember { mutableStateOf(false) }
+    var includePaperTemplate by remember { mutableStateOf(true) }
     var isExporting by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var errorText by remember { mutableStateOf<String?>(null) }
@@ -2753,7 +2993,13 @@ private fun ExportInfiniteNotebookDialog(
         onDismissRequest = { if (!isExporting) onDismiss() },
         containerColor = Color(0xFF1C1D24),
         titleContentColor = Color.White,
-        title = { Text("Akıllı PDF Olarak Dışa Aktar", fontWeight = FontWeight.Bold, fontSize = 18.sp) },
+        title = {
+            Text(
+                text = if (hasSlideCards) "PDF Olarak Dışa Aktar" else "Akıllı PDF Olarak Dışa Aktar",
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp
+            )
+        },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 val finished = result
@@ -2762,11 +3008,74 @@ private fun ExportInfiniteNotebookDialog(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text("Konum: ${finished.displayLocation}", color = Color(0xFFB4B4BE), fontSize = 12.sp)
                 } else {
-                    Text(
-                        text = "Sonsuz defterin A4 sayfalarına dönüştürülürken sayfa sınırına denk gelen yazılar, çizimler ve görseller otomatik algılanır; kesim noktası boşluğa kaydırılarak hiçbir içerik ortadan bölünmez.",
-                        color = Color(0xFFB4B4BE),
-                        fontSize = 13.sp
-                    )
+                    if (hasSlideCards) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = exportMode == NotebookExportMode.SLIDE_CARDS,
+                                enabled = !isExporting,
+                                onClick = { exportMode = NotebookExportMode.SLIDE_CARDS },
+                                label = { Text("Slayt Kartları (${content.slideCards.size})", fontSize = 12.sp) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(
+                                selected = exportMode == NotebookExportMode.SMART_A4,
+                                enabled = !isExporting,
+                                onClick = { exportMode = NotebookExportMode.SMART_A4 },
+                                label = { Text("Akıllı A4", fontSize = 12.sp) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
+                    if (exportMode == NotebookExportMode.SLIDE_CARDS && hasSlideCards) {
+                        Text(
+                            text = "Slayt kartları numara sırasına göre her kart ayrı PDF sayfası olacak şekilde dışa aktarılır.",
+                            color = Color(0xFFB4B4BE),
+                            fontSize = 13.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !isExporting) { includePaperTemplate = !includePaperTemplate },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = includePaperTemplate,
+                                enabled = !isExporting,
+                                onCheckedChange = { includePaperTemplate = it }
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Kağıt şablonunu uygula", color = Color(0xFFDADAE4), fontSize = 13.sp)
+                        }
+                        if (hasAnyReferenceImage) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !isExporting) { includeReferenceImages = !includeReferenceImages },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = includeReferenceImages,
+                                    enabled = !isExporting,
+                                    onCheckedChange = { includeReferenceImages = it }
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Referans görselleri dahil et", color = Color(0xFFDADAE4), fontSize = 13.sp)
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Sonsuz defterin A4 sayfalarına dönüştürülürken sayfa sınırına denk gelen yazılar, çizimler ve görseller otomatik algılanır; kesim noktası boşluğa kaydırılarak hiçbir içerik ortadan bölünmez.",
+                            color = Color(0xFFB4B4BE),
+                            fontSize = 13.sp
+                        )
+                    }
+
                     if (errorText != null) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(errorText!!, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
@@ -2808,8 +3117,21 @@ private fun ExportInfiniteNotebookDialog(
                         progress = 0f
                         scope.launch {
                             runCatching {
-                                InfiniteNotebookPdfExporter.exportSmartPdf(context, meta, content, layerOrder) { d, t ->
-                                    progress = if (t > 0) d.toFloat() / t else 0f
+                                if (exportMode == NotebookExportMode.SLIDE_CARDS && hasSlideCards) {
+                                    GhostSlidePdfExporter.exportSlideCardsPdf(
+                                        context = context,
+                                        meta = meta,
+                                        content = content,
+                                        layerOrder = layerOrder,
+                                        includeReferenceImages = includeReferenceImages,
+                                        includePaperTemplate = includePaperTemplate
+                                    ) { d, t ->
+                                        progress = if (t > 0) d.toFloat() / t else 0f
+                                    }
+                                } else {
+                                    InfiniteNotebookPdfExporter.exportSmartPdf(context, meta, content, layerOrder) { d, t ->
+                                        progress = if (t > 0) d.toFloat() / t else 0f
+                                    }
                                 }
                             }.onSuccess { res ->
                                 isExporting = false
@@ -2820,7 +3142,12 @@ private fun ExportInfiniteNotebookDialog(
                             }
                         }
                     }
-                ) { Text("Akıllı PDF Oluştur") }
+                ) {
+                    Text(
+                        if (exportMode == NotebookExportMode.SLIDE_CARDS && hasSlideCards) "Slayt PDF Oluştur"
+                        else "Akıllı PDF Oluştur"
+                    )
+                }
             }
         },
         dismissButton = {
@@ -2830,8 +3157,13 @@ private fun ExportInfiniteNotebookDialog(
 }
 
 // =========================================================================
-// 5. Sonsuz Not Defteri Çoklu Sayfa / Bölüm Önizleme Izgarası
+// 5. Sonsuz Not Defteri Çoklu Sayfa / Slayt Kartı Önizleme Izgarası
 // =========================================================================
+
+private enum class NotebookGridTab {
+    A4_PAGES,
+    SLIDE_CARDS
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -2842,11 +3174,19 @@ private fun NotebookPageGridOverlay(
     slices: List<NotebookPageSlice>,
     activePageIndex: Int,
     onSelectSlice: (NotebookPageSlice) -> Unit,
+    onSelectSlideCard: (GhostSlideCard) -> Unit,
     onClose: () -> Unit
 ) {
     val safeSlices = remember(slices) {
         if (slices.isNotEmpty()) slices
         else listOf(NotebookPageSlice(0, 0f, InfiniteNotebookPdfExporter.USABLE_HEIGHT_NORM))
+    }
+    val sortedSlideCards = remember(content.slideCards) {
+        content.slideCards.sortedDeterministic()
+    }
+    val hasSlides = sortedSlideCards.isNotEmpty()
+    var activeTab by remember(hasSlides) {
+        mutableStateOf(if (hasSlides) NotebookGridTab.SLIDE_CARDS else NotebookGridTab.A4_PAGES)
     }
     val safeActiveIdx = activePageIndex.coerceIn(0, safeSlices.lastIndex)
 
@@ -2857,8 +3197,17 @@ private fun NotebookPageGridOverlay(
                 (value.allocationByteCount / 1024).coerceAtLeast(1)
         }
     }
-    DisposableEffect(thumbCache) {
-        onDispose { thumbCache.evictAll() }
+    val slideThumbCache = remember(meta, content, layerOrder) {
+        object : LruCache<Long, Bitmap>(16 * 1024) {
+            override fun sizeOf(key: Long, value: Bitmap): Int =
+                (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+    DisposableEffect(thumbCache, slideThumbCache) {
+        onDispose {
+            thumbCache.evictAll()
+            slideThumbCache.evictAll()
+        }
     }
 
     BoxWithConstraints(
@@ -2893,14 +3242,18 @@ private fun NotebookPageGridOverlay(
                     title = {
                         Column {
                             Text(
-                                text = "Sayfa Önizleme",
+                                text = if (activeTab == NotebookGridTab.SLIDE_CARDS && hasSlides) "Slayt Kartları" else "Sayfa Önizleme",
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${safeSlices.size} sayfa • Şu an ${safeActiveIdx + 1}. sayfadasın",
+                                text = if (activeTab == NotebookGridTab.SLIDE_CARDS && hasSlides) {
+                                    "${sortedSlideCards.size} slayt kartı • Numara sırasına göre"
+                                } else {
+                                    "${safeSlices.size} sayfa • Şu an ${safeActiveIdx + 1}. sayfadasın"
+                                },
                                 fontSize = 11.sp,
                                 color = Color(0xFF9E9EA8),
                                 maxLines = 1,
@@ -2933,31 +3286,160 @@ private fun NotebookPageGridOverlay(
                 )
             }
         ) { innerPadding ->
-            LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Fixed(safeCols),
-                contentPadding = PaddingValues(14.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                items(
-                    items = safeSlices,
-                    key = { it.pageIndex }
-                ) { slice ->
-                    NotebookPageGridCell(
-                        meta = meta,
-                        content = content,
-                        layerOrder = layerOrder,
-                        slice = slice,
-                        isCurrent = slice.pageIndex == safeActiveIdx,
-                        thumbCache = thumbCache,
-                        onClick = { onSelectSlice(slice) }
+                if (hasSlides) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = activeTab == NotebookGridTab.SLIDE_CARDS,
+                            onClick = { activeTab = NotebookGridTab.SLIDE_CARDS },
+                            label = { Text("Slaytlar (${sortedSlideCards.size})", fontSize = 12.sp) }
+                        )
+                        FilterChip(
+                            selected = activeTab == NotebookGridTab.A4_PAGES,
+                            onClick = { activeTab = NotebookGridTab.A4_PAGES },
+                            label = { Text("A4 Sayfalar (${safeSlices.size})", fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                if (activeTab == NotebookGridTab.SLIDE_CARDS && hasSlides) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(safeCols.coerceAtMost(3)),
+                        contentPadding = PaddingValues(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(
+                            items = sortedSlideCards,
+                            key = { it.id }
+                        ) { card ->
+                            NotebookSlideGridCell(
+                                meta = meta,
+                                content = content,
+                                layerOrder = layerOrder,
+                                card = card,
+                                thumbCache = slideThumbCache,
+                                onClick = { onSelectSlideCard(card) }
+                            )
+                        }
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Fixed(safeCols),
+                        contentPadding = PaddingValues(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(
+                            items = safeSlices,
+                            key = { it.pageIndex }
+                        ) { slice ->
+                            NotebookPageGridCell(
+                                meta = meta,
+                                content = content,
+                                layerOrder = layerOrder,
+                                slice = slice,
+                                isCurrent = slice.pageIndex == safeActiveIdx,
+                                thumbCache = thumbCache,
+                                onClick = { onSelectSlice(slice) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NotebookSlideGridCell(
+    meta: InfiniteNotebookMeta,
+    content: InfiniteNotebookContent,
+    layerOrder: List<ContentLayer>,
+    card: GhostSlideCard,
+    thumbCache: LruCache<Long, Bitmap>,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    var thumb by remember(thumbCache, card.id, card.aspectRatio, card.referenceImagePath, card.referenceOpacity, card.referenceVisible) {
+        mutableStateOf(thumbCache.get(card.id))
+    }
+
+    LaunchedEffect(thumbCache, card.id, card.aspectRatio, card.referenceImagePath, card.referenceOpacity, card.referenceVisible) {
+        if (thumb == null) {
+            val rendered = withContext(Dispatchers.Default) {
+                GhostSlidePdfExporter.renderSlideCardBitmap(
+                    context = context,
+                    meta = meta,
+                    content = content,
+                    card = card,
+                    layerOrder = layerOrder,
+                    widthPx = 440,
+                    includeReferenceImage = true,
+                    includePaperTemplate = true
+                )
+            }
+            thumbCache.put(card.id, rendered)
+            thumb = rendered
+        }
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1D1F26)),
+        border = BorderStroke(1.dp, Color(0xFF80D8FF).copy(alpha = 0.28f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier.padding(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(card.safeAspectRatio)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(meta.paperTheme.bgArgb)),
+                contentAlignment = Alignment.Center
+            ) {
+                val bmp = thumb
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Slayt #${card.slideNumber}",
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = if (card.label.isNotBlank()) "Slayt #${card.slideNumber} • ${card.label}" else "Slayt #${card.slideNumber}",
+                color = Color(0xFFE3F2FD),
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

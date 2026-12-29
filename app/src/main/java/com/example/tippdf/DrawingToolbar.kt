@@ -93,6 +93,7 @@ fun DrawingToolbar(
     canPrevPage: Boolean = currentPageIndex > 0,
     canNextPage: Boolean = currentPageIndex < pageCount - 1,
     onOpenPageGrid: (() -> Unit)? = null,
+    onAddSlideCard: (() -> Unit)? = null,
     onCollapse: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -177,6 +178,15 @@ fun DrawingToolbar(
                         SmallIconPill(label = "↷", enabled = canRedo, onClick = onRedo)
 
                         ToolbarVerticalDivider()
+
+                        if (onAddSlideCard != null) {
+                            ToolChipButton(
+                                label = "▦ +Slayt",
+                                selected = false,
+                                activeColor = Color(0xFF1565C0),
+                                onClick = onAddSlideCard
+                            )
+                        }
 
                         ToolChipButton(
                             label = "☰ Katman",
