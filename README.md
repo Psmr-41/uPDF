@@ -11,9 +11,15 @@
 
 ## Ekran Görüntüleri
 
-| Okuma & Anatomi Modu | Hayalet Notlar & Kenar Genişletme | Sonsuz Defter |
+### Ana Ekran ve Okuma Modları
+| Ana Ekran | Aydınlık Mod | Anatomi Modu |
 | :---: | :---: | :---: |
-| ![Okuma Modu](docs/screenshots/reading-mode.png) | ![Not Alma](docs/screenshots/annotation.png) | ![Sonsuz Defter](docs/screenshots/infinite-canvas.png) |
+| ![Ana Ekran](docs/screenshots/home-page.png) | ![Aydınlık Mod](docs/screenshots/reading-mode-light.png) | ![Anatomi Modu](docs/screenshots/reading-mode-anatomy.png) |
+
+### Not Alma, Özelleştirme ve Sonsuz Defter
+| Hayalet Notlar | Kenar Genişletme | Görüntüleme Ayarları | Sonsuz Defter |
+| :---: | :---: | :---: | :---: |
+| ![Hayalet Notlar](docs/screenshots/annotation-ghost.png) | ![Kenar Genişletme](docs/screenshots/annotation-add-edge.png) | ![Görüntüleme Ayarları](docs/screenshots/annotation-settings.png) | ![Sonsuz Defter](docs/screenshots/infinite-canvas.png) |
 
 ---
 
