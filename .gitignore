@@ -13,3 +13,58 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# ==========================================
+# İMZA ANAHTARLARI VE GİZLİ DOSYALAR (KRİTİK)
+# ==========================================
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+keystore.properties
+signing.properties
+secrets.properties
+local.properties
+.env
+.env.*
+google-services.json
+
+# ==========================================
+# ANDROID & GRADLE DERLEME ÇIKTILARI
+# ==========================================
+.gradle/
+build/
+*/build/
+app/release/
+app/debug/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+output-metadata.json
+
+# ==========================================
+# IDE VE EDİTÖR DOSYALARI
+# ==========================================
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.navigation/
+.kotlin/
+
+# ==========================================
+# İŞLETİM SİSTEMİ VE GEÇİCİ DOSYALAR
+# ==========================================
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*~
